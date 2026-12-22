@@ -39,7 +39,7 @@ async function show(ctx, start) {
   save(true);
   const my = ++S.token;
   clearTimeout(S.nextTimer);
-  Object.assign(S, { ctx, info: null, work: null, subs: [], subIndex: -1, skipShown: null, failed: false });
+  Object.assign(S, { ctx, info: null, work: null, subs: [], subIndex: -1, skipShown: null, failed: false, parked: false });
   subView.set(null);
   clear(el.extra); clear(el.skip); clear(el.problem); closePop();
   if (!S.visible) {
@@ -143,7 +143,7 @@ export function back() {
   else close();
 }
 function save(leaving = false) {
-  if (!S.ctx || !S.visible || S.failed || !(video.currentTime > 0) || video.readyState < 1) return;
+  if (!S.ctx || !S.visible || S.failed || S.parked || !(video.currentTime > 0) || video.readyState < 1) return;
   S.lastSave = Date.now();
   saveProgress(S.ctx.media.id, video.currentTime, isFinite(video.duration) ? video.duration : S.info?.duration, { leaving });
 }
@@ -181,6 +181,15 @@ function copyLink(url) {
   toast(ok ? '已複製。在 mpv 或 VLC 選「開啟網址」貼上，12 小時內有效。' : url, { timeout: 7000 });
 }
 
+/** What was watched elsewhere counts now: this player's own place isn't saved until it plays again. */
+function park(c, at) {
+  if (S.ctx !== c) return;
+  S.parked = true;
+  if (at == null) return;
+  S.startAt = at; // for a file that hasn't loaded
+  if (video.readyState >= 1) seekTo(at);
+}
+
 /** Other players can't report back, so ask once on return. */
 function afterExternal(c) {
   modal((close) => {
@@ -189,12 +198,14 @@ function afterExternal(c) {
     return h('div.stack', h('h2', '看到哪裡了？'),
       h('div.muted', `${c.displayTitle} ${c.displaySubtitle || ''}。別的播放器不會回報進度，要在這裡記一下。`),
       h('div.row.wrap',
-        h('button.btn.primary', { onclick: () => done(() => call('watched.set', { type: c.episode ? 'episode' : 'media', id: c.episode?.id ?? c.media.id, watched: true })) }, '看完了'),
+        h('button.btn.primary', { onclick: () => done(async () => { await call('watched.set', { type: c.episode ? 'episode' : 'media', id: c.episode?.id ?? c.media.id, watched: true }); park(c); }) }, '看完了'),
         inp,
         h('button.btn', { onclick: () => {
           const p = inp.value.trim().split(/[:：.\s]/).map(Number);
           if (!inp.value.trim() || p.some(isNaN)) return toast('請輸入時間，例如 12:34');
-          done(() => saveProgress(c.media.id, p.reduce((a, b) => a * 60 + b, 0), c.media.duration || S.info?.duration));
+          const at = p.reduce((a, b) => a * 60 + b, 0);
+          park(c, at);
+          done(() => saveProgress(c.media.id, at, c.media.duration || S.info?.duration));
         } }, '記到這個時間'),
         h('button.btn.ghost', { onclick: () => close() }, '略過')));
   });
@@ -266,7 +277,7 @@ function ripple(side, total) {
 
 function wireVideo() {
   video.addEventListener('loadedmetadata', () => { if (S.startAt > 0.5 && S.startAt < (video.duration || Infinity) - 1) video.currentTime = S.startAt; S.startAt = 0; decor(); });
-  video.addEventListener('play', () => { updatePlay(); wake(); });
+  video.addEventListener('play', () => { S.parked = false; updatePlay(); wake(); });
   video.addEventListener('pause', () => { updatePlay(); if (!video.ended) save(); wake(true); });
   video.addEventListener('ratechange', updateSpeed);
   video.addEventListener('waiting', () => clear(el.center).append(h('div.pl-buffer')));
