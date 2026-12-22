@@ -89,7 +89,7 @@ export async function openBook(mediaId, { at, share, fromEnd = false } = {}) {
   if (my !== R.token) return;
   el.root.classList.remove('opening');
   R.view?.destroy();
-  closePop(); hideCard();
+  closePop(); hideCard(); hideStart();
   const ctx = book.context;
   const samePlace = R.work && ctx.work?.id === R.work.work.id;
   Object.assign(R, { book, ctx, prefs: { ...(book.prefs || {}) }, work: samePlace ? R.work : null, finished: false, total: book.total, saved: null, bookmarks: book.bookmarks || [], marks: ctx.marks || [] });
@@ -136,7 +136,7 @@ export async function close() {
   R.queue = null;
   R.side = null;
   clear(el.view);
-  closePop(); hideCard();
+  closePop(); hideCard(); hideStart();
   el.root.querySelector('.pl-quick-comment')?.remove();
   el.root.classList.remove('side-open', 'opening');
   el.side.classList.remove('open');
@@ -203,9 +203,10 @@ function endCard(inline = false) {
       h('button.btn', { onclick: () => { hideCard(); toggleSide('comments', true); }, html: icon('comment') + '留言' }),
       h('button.btn', { onclick: close }, '回到作品頁')));
 }
+const hideStart = () => el.root.querySelector('.rd-resume')?.remove();
 function offerStart(at) {
   const b = h('div.pl-resume.rd-resume', h('span', R.book.text ? `從 ${R.view.label(at)} 繼續` : `從第 ${at + 1} 頁繼續`), h('button.btn', { onclick: () => { b.remove(); R.view.goTo(0); } }, '從頭開始'));
-  el.root.querySelector('.rd-resume')?.remove();
+  hideStart();
   el.root.append(b);
   setTimeout(() => b.remove(), 5000);
 }
