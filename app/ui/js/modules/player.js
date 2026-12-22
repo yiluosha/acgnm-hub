@@ -6,6 +6,7 @@ import * as keys from '../shortcuts.js';
 import { rating, comments, commentBody, fmtClock } from '../components.js';
 import { router } from '../router.js';
 import { openBook } from './reader/index.js';
+import { introChapter, outroChapter, fmtSpeed } from '../playback.js';
 
 const S = {
   visible: false,
@@ -345,7 +346,7 @@ function updateVolume() {
 function updateSpeed() {
   if (!el.speedBtn) return;
   const s = S.props.speed ?? 1;
-  el.speedBtn.innerHTML = `${(+s).toFixed(1)}×<span class="tip">速度（Shift+. / Shift+,）</span>`;
+  el.speedBtn.innerHTML = `${fmtSpeed(s)}<span class="tip">速度（Shift+. / Shift+,）</span>`;
   el.speedBtn.classList.toggle('active', Math.abs(s - 1) > 0.001);
   if (S.pop === 'speed') renderPop();
 }
@@ -377,25 +378,21 @@ function changeVolume(d) {
 }
 function changeSpeed(d) {
   const max = app.settings['player.maxSpeed'] || 4;
-  const v = Math.round(Math.max(0.1, Math.min(max, (S.props.speed ?? 1) + d)) * 10) / 10;
+  const v = Math.round(Math.max(0.1, Math.min(max, (S.props.speed ?? 1) + d)) * 100) / 100;
   set('speed', v);
-  osd(`速度 ${v.toFixed(1)}×`);
+  osd(`速度 ${fmtSpeed(v)}`);
 }
 
 // ── skip intro / outro ──
 function introRange() {
   const s = S.ctx?.season;
   if (s?.skipIntroEnd != null) return [s.skipIntroStart ?? 0, s.skipIntroEnd];
-  const chs = S.props['chapter-list'] || [];
-  const i = chs.findIndex((c) => /^(op|opening|intro|オープニング|片頭|片头)\b/i.test(c.title || ''));
-  if (i >= 0) return [chs[i].time, chs[i + 1]?.time ?? chs[i].time + 90];
-  return null;
+  return introChapter(S.props['chapter-list'], S.props.duration);
 }
 function outroStart() {
   const s = S.ctx?.season;
   if (s?.skipOutroStart != null) return s.skipOutroStart;
-  const ch = (S.props['chapter-list'] || []).find((c) => /^(ed|ending|outro|エンディング|片尾)\b/i.test(c.title || ''));
-  return ch ? ch.time : null;
+  return outroChapter(S.props['chapter-list'], S.props.duration);
 }
 function checkSkip(t) {
   if (S.skipShownFor === 'done') return; // skipped to the end; nothing more to offer for this file
@@ -644,7 +641,7 @@ function registerKeys() {
   K('mute', () => { set('mute', !S.props.mute); osd(S.props.mute ? '取消靜音' : '靜音'); });
   K('speedUp', () => changeSpeed(0.1));
   K('speedDown', () => changeSpeed(-0.1));
-  K('speedReset', () => { set('speed', 1); osd('速度 1.0×'); });
+  K('speedReset', () => { set('speed', 1); osd(`速度 ${fmtSpeed(1)}`); });
   K('fullscreen', () => setFullscreen(!S.fullscreen));
   K('exit', () => {
     if (el.root.querySelector('.pl-quick-comment')) return el.root.querySelector('.pl-quick-comment').remove();
