@@ -22,6 +22,7 @@ const S = {
   nextTimer: 0,
   work: null,
   skipShownFor: null,
+  askedAt: 0, loadedAt: -1, // when this file was asked for, and when mpv last finished opening one
 };
 let el = {};
 
@@ -32,20 +33,16 @@ function pbtn(name, tip, onclick, extra = '') {
 
 export function isActive() { return S.visible; }
 
-export async function playMedia(mediaId, start) {
-  try {
-    const r = await call('player.play', { mediaId, start });
-    handleResult(r, start);
-  } catch (e) { toastErr(e); }
-}
-export async function openUri(uri) {
-  try { handleResult(await call('player.open', { uri })); } catch (e) { toastErr(e); }
-}
-export async function openFiles() {
-  try { const r = await call('player.openFiles'); if (r) handleResult(r); } catch (e) { toastErr(e); }
+export const playMedia = (mediaId, start) => open('player.play', { mediaId, start }, start);
+export const openUri = (uri) => open('player.open', { uri });
+export const openFiles = () => open('player.openFiles');
+
+async function open(method, args, start) {
+  const askedAt = performance.now();
+  try { const r = await call(method, args); if (r) handleResult(r, start, askedAt); } catch (e) { toastErr(e); }
 }
 
-function handleResult(r, start) {
+function handleResult(r, start, askedAt) {
   if (r.read) {
     if (S.visible) close();
     openBook(r.mediaId, { at: start });
@@ -59,16 +56,20 @@ function handleResult(r, start) {
     toast('已在官方網頁視窗開啟（巴哈姆特動畫瘋需在官方頁面觀看）。看完可在作品頁標記看過。');
     return;
   }
-  show(r.context);
+  S.askedAt = askedAt;
+  show(r.context, start);
 }
+/** mpv has opened the file on screen, so positions and chapters are its own. */
+const loaded = () => S.loadedAt >= S.askedAt;
 
-function show(ctx) {
-  clearTimeout(S.nextTimer);
+function show(ctx, start) {
+  hideNextCard();
   S.ctx = ctx;
-  S.pos = ctx.resumeAt || 0;
+  S.exited = false;
+  S.pos = start ?? ctx.resumeAt ?? 0;
   S.posAt = performance.now();
   S.props['eof-reached'] = false;
-  S.skipShownFor = null;
+  resetSkip();
   S.work = null;
   if (!S.visible) {
     S.visible = true;
@@ -77,7 +78,8 @@ function show(ctx) {
   }
   el.root.classList.toggle('external-video', !S.embedded);
   renderStatic();
-  if (ctx.resumeAt > 5) showResume(ctx.resumeAt);
+  if (start == null && ctx.resumeAt > 5) showResume(ctx.resumeAt);
+  else hideResume();
   call('window.setTitle', { title: `${ctx.displayTitle}${ctx.displaySubtitle ? ' — ' + ctx.displaySubtitle : ''}` }).catch(() => {});
   wake();
   if (S.side) renderSide();
@@ -86,7 +88,7 @@ function show(ctx) {
 
 export async function close() {
   if (!S.visible) return;
-  clearTimeout(S.nextTimer);
+  hideNextCard();
   S.visible = false;
   try { await call('player.stop'); } catch {}
   if (S.fullscreen) await setFullscreen(false);
@@ -111,6 +113,7 @@ const set = (name, value) => call('player.set', { name, value }).catch((e) => to
 function seekTo(t, exact = true) {
   const d = S.props.duration || S.ctx?.media?.duration || 0;
   t = Math.max(0, d ? Math.min(d - 0.2, t) : t);
+  hideNextCard();
   S.pos = t;
   S.posAt = performance.now();
   cmd('seek', t, exact ? 'absolute+exact' : 'absolute+keyframes');
@@ -125,11 +128,11 @@ function curTime() {
 
 function onMpv(m) {
   if (m.type === 'ready') { S.embedded = m.embedded; el.root?.classList.toggle('external-video', S.visible && !S.embedded); return; }
-  if (m.type === 'error') { toast('無法播放：' + m.message, { error: true }); return; }
+  if (m.type === 'error') { hideResume(); toast('無法播放：' + m.message, { error: true }); return; }
   if (m.type === 'exited') { if (S.visible) toast('播放器已關閉', { error: true }); return; }
   if (m.type === 'eof') { onEof(); return; }
   if (m.type === 'event') {
-    if (m.name === 'file-loaded') { S.props['eof-reached'] = false; hideNextCard(); }
+    if (m.name === 'file-loaded') { S.props['eof-reached'] = false; S.exited = false; S.loadedAt = performance.now(); hideNextCard(); S.resumeCard?.countdown(); }
     if (m.name === 'seek' || m.name === 'playback-restart') { /* position arrives with time-pos */ }
     return;
   }
@@ -143,6 +146,7 @@ function onMpv(m) {
     case 'speed': updateSpeed(); break;
     case 'paused-for-cache': case 'seeking': updateBuffering(); break;
     case 'duration': case 'demuxer-cache-time': case 'chapter-list': case 'ab-loop-a': case 'ab-loop-b': renderSeekDecor(); break;
+    case 'eof-reached': if (!value) hideNextCard(); break; // went back to watch more
     case 'sub-delay': case 'audio-delay': el.popSync?.(); break;
     case 'track-list': case 'sid': case 'aid': if (S.pop === 'subs' || S.pop === 'audio') renderPop(); break;
   }
@@ -396,7 +400,9 @@ function outroStart() {
   if (s?.skipOutroStart != null) return s.skipOutroStart;
   return outroChapter(S.props['chapter-list'], S.props.duration);
 }
+function resetSkip() { S.skipShownFor = null; clear(el.skip); }
 function checkSkip(t) {
+  if (!loaded()) return; // still the file before
   if (S.skipShownFor === 'done') return; // skipped to the end; nothing more to offer for this file
   const intro = introRange();
   const out = outroStart();
@@ -458,12 +464,16 @@ function onEof() {
   }
   wake(true);
 }
-function hideNextCard() { clearTimeout(S.nextTimer); clear(el.extra); }
+function hideNextCard() { clearTimeout(S.nextTimer); el.extra.querySelector('.pl-card')?.remove(); }
 function showResume(at) {
   const card = h('div.pl-resume', `從 ${fmtTime(at)} 繼續播放`, h('button.btn.sm', { onclick: () => { seekTo(0); card.remove(); } }, '從頭開始'));
+  // Seven seconds of the video itself: a stream can take longer than that to open.
+  card.countdown = () => setTimeout(() => card.remove(), 7000);
+  S.resumeCard = card;
   clear(el.extra).append(card);
-  setTimeout(() => card.remove(), 7000);
+  if (loaded()) card.countdown();
 }
+function hideResume() { S.resumeCard?.remove(); S.resumeCard = null; }
 
 // ── popovers ──
 function togglePop(name) { S.pop === name ? closePop() : ((S.pop = name), renderPop(), wake(true)); }
@@ -563,7 +573,7 @@ async function setSkip(field) {
   try {
     S.ctx.season = await call('seasons.update', { id: s.id, patch });
     osd(field ? '已儲存，整季都會套用' : '已清除');
-    S.skipShownFor = null;
+    resetSkip();
   } catch (e) { toastErr(e); }
 }
 async function screenshot() {
