@@ -4,12 +4,12 @@ import { icon } from '../icons.js';
 import { router } from '../router.js';
 import { addFolderFlow, addLinkDialog, artWall, canBulk } from './shelf.js';
 
-const state = { kind: null, status: null, tags: [], doujin: null, sort: 'recent', query: '', view: 'grid' };
+const state = { kind: null, status: null, tags: [], doujin: null, favorite: false, sort: 'recent', query: '', view: 'grid' };
 
 export async function renderLibrary(page, params = {}) {
   if (params.kind !== undefined) state.kind = params.kind;
   if (params.tagId) { // followed a tag: everything that has it. Only once, a refresh keeps what was changed since.
-    Object.assign(state, { tags: [params.tagId], status: null, doujin: null, query: '' });
+    Object.assign(state, { tags: [params.tagId], status: null, doujin: null, favorite: false, query: '' });
     delete params.tagId;
   }
   if (params.status !== undefined) state.status = params.status;
@@ -28,6 +28,13 @@ export async function renderLibrary(page, params = {}) {
     h('option', { value: '' }, '所有狀態'), Object.entries(statusFor(state.kind)).filter(([k]) => k !== 'none').map(([k, l]) => h('option', { value: k, selected: state.status === k }, l)));
   const doujin = h('select.select', { title: '同人作品', onchange: (e) => { state.doujin = { only: true, none: false }[e.target.value] ?? null; load(); } },
     [['', '含同人'], ['only', '只看同人'], ['none', '不看同人']].map(([k, l]) => h('option', { value: k, selected: ({ true: 'only', false: 'none' }[state.doujin] ?? '') === k }, l)));
+  const fav = h('button.icon-btn' + (state.favorite ? '.active' : ''), { title: '只看最愛', 'aria-label': '只看最愛', 'aria-pressed': String(state.favorite), html: icon(state.favorite ? 'heartFill' : 'heart'), onclick: () => {
+    state.favorite = !state.favorite;
+    fav.classList.toggle('active', state.favorite);
+    fav.setAttribute('aria-pressed', state.favorite);
+    fav.innerHTML = icon(state.favorite ? 'heartFill' : 'heart');
+    load();
+  } });
   const sort = h('select.select', { onchange: (e) => { state.sort = e.target.value; load(); } },
     [['recent', isReading(state.kind) ? '最近看過' : '最近觀看'], ['added', '最近加入'], ['title', '標題'], ['year', '年份'], ['score', '評分'], ['updated', '最近更新']].map(([k, l]) => h('option', { value: k, selected: state.sort === k }, l)));
   const viewBtn = h('button.icon-btn', { title: '切換檢視', html: icon(state.view === 'grid' ? 'list' : 'library'), onclick: () => { state.view = state.view === 'grid' ? 'list' : 'grid'; viewBtn.innerHTML = icon(state.view === 'grid' ? 'list' : 'library'); load(); } });
@@ -46,17 +53,17 @@ export async function renderLibrary(page, params = {}) {
       !art && can('works.create') ? h('button.btn', { onclick: newWork, html: icon('plus') + '新增作品' }) : null,
       can('library.addFolder') ? h('button.btn', { onclick: () => addFolderFlow(isReading(state.kind) ? state.kind : 'anime'), html: icon('folder') + '加入資料夾' }) : null,
       can('library.scan') ? h('button.btn', { onclick: rescan, html: icon('refresh') + '重新掃描' }) : null),
-    h('div.filter-bar', seg, search, status, doujin, sort, h('span.spacer'), sizes, art ? null : viewBtn),
+    h('div.filter-bar', seg, search, status, doujin, fav, sort, h('span.spacer'), sizes, art ? null : viewBtn),
     allTags.length ? tagBar : '',
     results,
   );
 
-  const filtered = () => state.query || state.tags.length || state.status || state.doujin != null;
+  const filtered = () => state.query || state.tags.length || state.status || state.favorite || state.doujin != null;
   async function load() {
     try {
-      // Pictures would drown everything else in "all", but whoever picked a tag wants all that has it.
-      const notKinds = state.kind || state.tags.length ? [] : ['illustration'];
-      const ws = await call('works.list', { filter: { kind: state.kind, notKinds, watchStatus: state.status, doujin: state.doujin, tagIds: state.tags, tagMode: 'all', query: state.query, sort: art && state.sort === 'recent' ? 'added' : state.sort, limit: art ? 20000 : 2000 } });
+      // Pictures would drown everything else in "all", but a tag or the favourites are asked for as a whole.
+      const notKinds = state.kind || state.tags.length || state.favorite ? [] : ['illustration'];
+      const ws = await call('works.list', { filter: { kind: state.kind, notKinds, watchStatus: state.status, doujin: state.doujin, favorite: state.favorite || null, tagIds: state.tags, tagMode: 'all', query: state.query, sort: art && state.sort === 'recent' ? 'added' : state.sort, limit: art ? 20000 : 2000 } });
       wall?.stop();
       wall = null;
       clear(results);
