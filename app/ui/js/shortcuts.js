@@ -98,18 +98,23 @@ export function keyOf(e) {
   return parts.join('+');
 }
 
+/** The user's own keys for an action; [] = none on purpose. Older versions could store a lone Shift or Ctrl, which no key press matches. */
+function own(id) {
+  const all = app.settings?.shortcuts?.[id];
+  const keys = all?.filter((k) => !NOT_ALONE.includes(k.split('+').pop()));
+  return keys?.length || !all?.length ? keys : undefined;
+}
+
 /** Keys that count now. The same key may mean one thing in the player and another in the reader. */
 export function bindings(scope) {
-  const over = app.settings?.shortcuts || {};
   const map = new Map();
-  for (const s of ['global', scope]) for (const [id, , keys, sc] of ACTIONS) if (sc === s) for (const k of over[id] || keys) map.set(k, id);
+  for (const s of ['global', scope]) for (const [id, , keys, sc] of ACTIONS) if (sc === s) for (const k of own(id) || keys) map.set(k, id);
   return map;
 }
 
 export function keysFor(id) {
-  const over = app.settings?.shortcuts || {};
   const a = ACTIONS.find((x) => x[0] === id);
-  return over[id] || (a ? a[2] : []);
+  return own(id) || (a ? a[2] : []);
 }
 
 /** Other actions that use one of `keys` where `id` would: in its own scope, or in one that is active together with it. */

@@ -162,7 +162,7 @@ export async function renderSettings(page, params = {}) {
   }
   if (active === 'keys') {
     const box = h('div.card', { style: { overflow: 'hidden' } });
-    const over = { ...(s.shortcuts || {}) };
+    const over = Object.fromEntries(Object.keys(s.shortcuts || {}).map((id) => [id, keysFor(id)]));
     /** `keys` null = back to the defaults. A key does one thing per scope, so it is taken from the action that had it. */
     const assign = async (id, keys) => {
       const [, label, defaults, scope] = ACTIONS.find((a) => a[0] === id);
