@@ -74,7 +74,7 @@ works         作品：kind(anime|movie|comic|novel|illustration|game|other)、t
 seasons       季／篇章：work_id、number、title、kind(tv|movie|ova|ona|special)
 episodes      集：season_id、number(REAL，可 12.5)、title、kind(main|sp|op|ed|pv)
 media         實際可播放的來源：episode_id(可空)、source(local|youtube|url|plugin:x|bahamut|web)、uri、title、duration、
-              format(空=影片|pages|text|image)、lang、align（手動指定的日中對齊）、hidden（移除過，掃描時不再加回）
+              format(空=影片|pages|text|image)、lang、align（手動指定的日中對齊，同一卷的每個對照版本各一組）、hidden（移除過，掃描時不再加回）
 progress      續播：media_id、position、duration、finished、play_count、updated_at（Reader 存的是頁或段的序號與總數）
 bookmarks     書籤：media_id、position、label
 universes     世界觀／系列（同世界觀的作品群）

@@ -379,14 +379,23 @@ impl Store {
     /// Pins between two versions, as (paragraph of `main`, paragraph of `pair`). They are stored once, on
     /// either of the two, and turned round when read from the other side.
     fn pins_between(&self, main: &Media, pair: &Media) -> Result<String> {
-        let (mut p, q) = (self.pins(pair.id)?, self.pins(main.id)?);
-        if p.with != main.uid {
-            if q.with != pair.uid || q.pins.is_empty() {
-                return Ok(String::new());
-            }
-            p = Pins { with: String::new(), pins: q.pins.iter().map(|&(a, b)| (b, a)).collect() };
+        let mut pins = self.pins(pair.id)?.of(&main.uid).to_vec();
+        if pins.is_empty() {
+            pins = self.pins(main.id)?.of(&pair.uid).iter().map(|&(a, b)| (b, a)).collect();
         }
-        Ok(serde_json::to_string(&p)?)
+        if pins.is_empty() {
+            return Ok(String::new());
+        }
+        Ok(serde_json::to_string(&Pins { pins, ..Default::default() })?)
+    }
+
+    /// Replace the pins that `on` keeps for the version `with`; those for other versions stay.
+    fn put_pins(&self, on: i64, with: &str, pins: Vec<(usize, usize)>) -> Result<()> {
+        let mut p = self.pins(on)?;
+        p.put(with, pins);
+        let text = if p.pins.is_empty() { String::new() } else { serde_json::to_string(&p)? };
+        self.conn.execute("UPDATE media SET align=?2 WHERE id=?1", params![on, text])?;
+        Ok(())
     }
 
     fn reading_extra(&self, c: &PlayContext) -> Result<Extra> {
@@ -458,19 +467,18 @@ impl Store {
             bail!("兩個檔案不是同一卷");
         }
         let (own, other) = (self.pins(t.id)?, self.pins(m.id)?);
-        let (on, with, mut p, a, b) = if other.with == t.uid && !other.pins.is_empty() { (m.id, t.uid, other, b, a) } else { (t.id, m.uid, own, a, b) };
-        if p.with != with {
-            p = Pins { with, pins: vec![] };
-        }
+        let turned = !other.of(&t.uid).is_empty();
+        let (on, with, old, a, b) = if turned { (m.id, &t.uid, other.of(&t.uid), b, a) } else { (t.id, &m.uid, own.of(&m.uid), a, b) };
+        let mut p = Pins { pins: old.to_vec(), ..Default::default() };
         p.add(a, b);
-        self.conn.execute("UPDATE media SET align=?2 WHERE id=?1", params![on, serde_json::to_string(&p)?])?;
-        Ok(())
+        self.put_pins(on, with, p.pins)
     }
 
     /// Forget the hand-made pairs between two versions.
     pub fn clear_pins(&self, main: i64, translation: i64) -> Result<()> {
-        self.conn.execute("UPDATE media SET align='' WHERE id IN (?1, ?2)", [main, translation])?;
-        Ok(())
+        let (m, t) = (self.get_media(main)?, self.get_media(translation)?);
+        self.put_pins(m.id, &t.uid, vec![])?;
+        self.put_pins(t.id, &m.uid, vec![])
     }
 
     /// Put a file (or folder) into the library as a reading format, or find it there.

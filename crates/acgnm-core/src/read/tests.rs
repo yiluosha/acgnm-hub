@@ -327,13 +327,49 @@ fn hostile_archives() {
     assert!(t0.elapsed().as_secs() < 5);
 }
 
+/// Hand-made pairs with one version survive pairs with another.
+#[test]
+fn pins_for_three_versions() {
+    let t = tempfile::tempdir().unwrap();
+    let s = store();
+    let w = s.create_work("novel", "x").unwrap();
+    let ep = |id: i64| s.conn.execute("UPDATE media SET episode_id=(SELECT id FROM episodes LIMIT 1) WHERE id=?1", [id]).unwrap();
+    s.conn.execute("INSERT INTO seasons (work_id, number) VALUES (?1, 1)", [w.id]).unwrap();
+    s.conn.execute("INSERT INTO episodes (season_id, number, created_at) VALUES ((SELECT id FROM seasons), 1, 1)", []).unwrap();
+    let [ja, hant, hans] = ["ja.txt", "hant.txt", "hans.txt"].map(|n| {
+        let id = s.reading_media(&t.path().join(n), "text").unwrap().id;
+        ep(id);
+        id
+    });
+    let between = |a: i64, b: i64| -> Vec<(usize, usize)> {
+        let p = s.pins_between(&s.get_media(a).unwrap(), &s.get_media(b).unwrap()).unwrap();
+        serde_json::from_str::<Pins>(&p).unwrap_or_default().pins
+    };
+    s.add_pin(hant, ja, 1, 2).unwrap();
+    // As written by earlier versions of the app.
+    let old: String = s.conn.query_row("SELECT align FROM media WHERE id=?1", [ja], |r| r.get(0)).unwrap();
+    assert_eq!(old, format!(r#"{{"with":"{}","pins":[[1,2]]}}"#, s.get_media(hant).unwrap().uid));
+    s.add_pin(hans, ja, 5, 6).unwrap();
+    s.add_pin(hans, hant, 7, 8).unwrap();
+    s.add_pin(ja, hant, 4, 3).unwrap();
+    assert_eq!((between(hant, ja), between(ja, hant)), (vec![(1, 2), (3, 4)], vec![(2, 1), (4, 3)]));
+    assert_eq!((between(hans, ja), between(hant, hans)), (vec![(5, 6)], vec![(8, 7)]));
+    s.clear_pins(ja, hant).unwrap();
+    assert!(between(hant, ja).is_empty());
+    assert_eq!((between(ja, hans), between(hans, hant)), (vec![(6, 5)], vec![(7, 8)]));
+    s.clear_pins(hans, ja).unwrap();
+    assert_eq!(s.pins(ja).unwrap(), Pins::default());
+}
+
+fn tar() -> Option<&'static str> {
+    let tar = if cfg!(windows) { r"C:\Windows\System32\tar.exe" } else { "bsdtar" };
+    std::process::Command::new(tar).arg("--version").output().is_ok_and(|o| o.status.success()).then_some(tar)
+}
+
 /// rar/7z/tar go through the system's bsdtar; skipped where it isn't installed.
 #[test]
 fn unpacks_with_tar() {
-    let tar = if cfg!(windows) { r"C:\Windows\System32\tar.exe" } else { "bsdtar" };
-    if !std::process::Command::new(tar).arg("--version").output().is_ok_and(|o| o.status.success()) {
-        return;
-    }
+    let Some(tar) = tar() else { return };
     let t = tempfile::tempdir().unwrap();
     let src = t.path().join("src");
     put(&src.join("ch1/2.png"), &picture(6, 9));

@@ -217,9 +217,25 @@ pub struct Pins {
     /// uid of the media this is a translation of.
     pub with: String,
     pub pins: Vec<(usize, usize)>,
+    /// The same for further versions of the volume.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub more: Vec<Pins>,
 }
 
 impl Pins {
+    pub fn of(&self, with: &str) -> &[(usize, usize)] {
+        std::iter::once(self).chain(&self.more).find(|p| p.with == with).map(|p| p.pins.as_slice()).unwrap_or_default()
+    }
+    /// Replace the pairs with one version.
+    pub fn put(&mut self, with: &str, pins: Vec<(usize, usize)>) {
+        let mut old = std::mem::take(self);
+        let more = std::mem::take(&mut old.more);
+        let kept = std::iter::once(old).chain(more).filter(|p| p.with != with);
+        let mut all = std::iter::once(Pins { with: with.into(), pins, more: vec![] }).chain(kept).filter(|p| !p.pins.is_empty());
+        if let Some(first) = all.next() {
+            *self = Pins { more: all.collect(), ..first };
+        }
+    }
     /// Add a pair; older ones that would cross it are dropped.
     pub fn add(&mut self, a: usize, b: usize) {
         self.pins.retain(|&(x, y)| (x < a && y < b) || (x > a && y > b));
