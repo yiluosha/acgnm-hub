@@ -473,6 +473,7 @@ function ended() {
       rating({ type: c.targetType, id: c.targetId, value: c.score, compact: true, onChange: (v) => (c.score = v) }),
       h('div.row', next ? h('button.btn.primary', { onclick: () => playMedia(next) }, '下一集') : null, h('button.btn', { onclick: close }, '回作品頁'))));
   }
+  video.addEventListener('seeking', hide, { once: true }); // going back to watch again
   wake(true);
 }
 function resumeCard(at) {
@@ -557,6 +558,7 @@ function renderSide() {
 async function refreshMarks() { if (S.visible && S.ctx) { S.ctx.marks = await call('timeline.marks', { mediaId: S.ctx.media.id }).catch(() => S.ctx.marks); decor(); } }
 
 function quickComment() {
+  const c = S.ctx; // the comment belongs to this video, even if another one starts before it is sent
   const t = video.currentTime;
   const resume = !video.paused;
   video.pause();
@@ -564,7 +566,7 @@ function quickComment() {
   const done = () => { wrap.remove(); if (resume) play(); };
   const submit = async () => {
     try {
-      await call('comments.add', { type: S.ctx.targetType, id: S.ctx.targetId, body: ta.value });
+      await call('comments.add', { type: c.targetType, id: c.targetId, body: ta.value });
       refreshMarks(); S.reloadComments?.(); osd('已留言'); done();
     } catch (e) { toastErr(e); }
   };

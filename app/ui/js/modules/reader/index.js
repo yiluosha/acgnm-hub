@@ -401,6 +401,7 @@ async function reloadMarks() {
   try { R.marks = await call('timeline.marks', { mediaId: R.ctx.media.id }); drawSeek(); } catch {}
 }
 function quickComment(p = markPlace()) {
+  const c = R.ctx; // the comment belongs to this book, even if another one opens before it is sent
   el.root.querySelector('.pl-quick-comment')?.remove();
   const ta = h('textarea.textarea', { value: anchor(p) + ' ', rows: 3 });
   const box = h('div.pl-quick-comment', ta, h('div.row', { style: { marginTop: '10px' } }, h('span.muted.grow', { style: { fontSize: '12px' } }, matchMedia('(hover:none)').matches ? '' : 'Ctrl+Enter 送出 · Esc 取消'),
@@ -408,7 +409,7 @@ function quickComment(p = markPlace()) {
   const send = async () => {
     if (!ta.value.trim()) return;
     try {
-      await call('comments.add', { type: R.ctx.targetType, id: R.ctx.targetId, body: ta.value.trim() });
+      await call('comments.add', { type: c.targetType, id: c.targetId, body: ta.value.trim() });
       box.remove();
       osd('已留言');
       reloadMarks();
