@@ -12,6 +12,7 @@ pub mod probe;
 pub mod provider;
 pub mod read;
 pub mod scan;
+pub mod settings;
 pub mod sync;
 pub mod tracker;
 

@@ -365,7 +365,7 @@ pub fn set(app: &AppHandle, name: &str, value: Value) -> Result<()> {
             json!(v)
         }
         "speed" => {
-            let max = st.setting("player.maxSpeed").as_f64().unwrap_or(4.0);
+            let max = st.setting("player.maxSpeed").as_f64().unwrap_or(4.0).max(0.1);
             json!(((value.as_f64().unwrap_or(1.0) * 100.0).round() / 100.0).clamp(0.1, max))
         }
         _ => value,

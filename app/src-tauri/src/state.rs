@@ -96,13 +96,7 @@ impl AppState {
 
     pub fn settings(&self) -> Value {
         let stored = self.store().all_settings().unwrap_or_default();
-        let mut s = default_settings(&self.paths);
-        if let Value::Object(m) = &mut s {
-            for (k, v) in stored {
-                m.insert(k, v);
-            }
-        }
-        s
+        acgnm_core::settings::merge(default_settings(&self.paths), stored)
     }
 
     /// Scan options from settings.
