@@ -47,7 +47,7 @@ impl AppState {
         if let Some(r) = &resource_dir {
             plugin_dirs.push(r.join("plugins"));
         }
-        plugin_dirs.dedup();
+        let plugin_dirs = acgnm_core::paths::unique(plugin_dirs); // the resource folder is the program folder on Windows
         let videos = app.path().video_dir().unwrap_or_else(|_| data_dir.clone());
         let paths = Paths {
             covers_dir,

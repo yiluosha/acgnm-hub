@@ -117,7 +117,7 @@ impl Provider for LocalProvider {
         !url.contains("://") || url.starts_with("file://")
     }
     fn resolve(&self, url: &str) -> Result<Playable> {
-        let p = url.strip_prefix("file://").unwrap_or(url);
+        let p = file_path(url);
         if !Path::new(p).exists() {
             bail!("找不到檔案：{p}");
         }
@@ -159,6 +159,44 @@ impl Provider for UrlProvider {
         }
         youtube::ytdlp_download(&self.tools, link, dir)
     }
+}
+
+/// The path in a `file://` URL, or the text itself.
+fn file_path(input: &str) -> &str {
+    let Some(p) = input.strip_prefix("file://") else { return input };
+    // file:///C:/x: the slash before the drive isn't part of a Windows path.
+    p.strip_prefix('/').filter(|r| r.as_bytes().get(1) == Some(&b':')).unwrap_or(p)
+}
+
+/// What was typed, pasted or picked, as it goes into the library: a file that exists, in its one spelling, or
+/// a URL. `www.youtube.com/watch?v=…` gets the https:// that browsers leave out.
+pub fn normalize_input(input: &str) -> Result<String> {
+    let s = input.trim().trim_matches('"').trim();
+    if s.is_empty() {
+        bail!("請輸入檔案或網址");
+    }
+    if s.contains("://") && !s.starts_with("file://") {
+        return Ok(s.to_string());
+    }
+    let path = Path::new(file_path(s));
+    if path.exists() {
+        return Ok(crate::paths::canonical(path).to_string_lossy().into_owned());
+    }
+    if is_web_address(s) {
+        return Ok(format!("https://{s}"));
+    }
+    bail!("找不到檔案：{s}")
+}
+
+/// `www.site.tv` or `site.tv/something`, without a scheme.
+fn is_web_address(s: &str) -> bool {
+    if s.contains(char::is_whitespace) || s.contains('\\') {
+        return false;
+    }
+    let host = s.split(['/', '?', '#', ':']).next().unwrap_or("");
+    let label = |l: &str| !l.is_empty() && l.chars().all(|c| c.is_alphanumeric() || c == '-');
+    let tld = host.rsplit('.').next().unwrap_or("");
+    host.contains('.') && host.split('.').all(label) && tld.chars().count() >= 2 && tld.chars().all(char::is_alphabetic) && (s.starts_with("www.") || s.contains('/'))
 }
 
 pub fn looks_like_direct_media(url: &str) -> bool {
@@ -204,5 +242,30 @@ impl Providers {
             .find(|p| p.can_handle(url))
             .cloned()
             .ok_or_else(|| anyhow!("沒有片源能開啟 {url}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_addresses_and_files() {
+        assert_eq!(normalize_input(" www.youtube.com/watch?v=abc ").unwrap(), "https://www.youtube.com/watch?v=abc");
+        assert_eq!(normalize_input("youtu.be/abc").unwrap(), "https://youtu.be/abc");
+        assert_eq!(normalize_input("example.org:8080/a.mp4").unwrap(), "https://example.org:8080/a.mp4");
+        assert_eq!(normalize_input("https://example.org/a").unwrap(), "https://example.org/a");
+        for missing in ["", "ep 01.mkv", "ep01.mkv", r"C:\nowhere\www.a.com\x.mkv", "C:/nowhere/x.mkv", "/nowhere/a.tv/x.mkv"] {
+            assert!(normalize_input(missing).is_err(), "{missing}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("ep01.mkv");
+        std::fs::write(&f, b"x").unwrap();
+        let want = crate::paths::canonical(&f).to_string_lossy().into_owned();
+        assert_eq!(normalize_input(&f.to_string_lossy()).unwrap(), want);
+        // Explorer's "copy as path" adds quotes.
+        assert_eq!(normalize_input(&format!("\"{}\"", f.display())).unwrap(), want);
+        #[cfg(windows)]
+        assert_eq!(normalize_input(&format!("file:///{}", f.to_string_lossy().replace('\\', "/"))).unwrap(), want);
     }
 }
