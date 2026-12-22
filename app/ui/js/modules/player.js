@@ -126,6 +126,8 @@ function onMpv(m) {
   if (m.type === 'error') { toast('無法播放：' + m.message, { error: true }); return; }
   if (m.type === 'exited') { if (S.visible) toast('播放器已關閉', { error: true }); return; }
   if (m.type === 'eof') { onEof(); return; }
+  if (m.type === 'action') { if (S.visible) keys.run('player', m.id); return; } // key pressed in the separate mpv window
+  if (m.type === 'title') { if (S.visible && S.ctx.media.id === m.mediaId) { S.ctx.displayTitle = m.title; el.title.textContent = m.title; call('window.setTitle', { title: m.title }).catch(() => {}); } return; }
   if (m.type === 'event') {
     if (m.name === 'file-loaded') { S.props['eof-reached'] = false; hideNextCard(); }
     if (m.name === 'seek' || m.name === 'playback-restart') { /* position arrives with time-pos */ }

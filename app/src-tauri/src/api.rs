@@ -171,7 +171,7 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
                     _ => ("圖片", IMAGE_FILTER),
                 };
                 let path = match given {
-                    Some(u) => Some(PathBuf::from(u.trim())),
+                    Some(u) => Some(PathBuf::from(u)),
                     None => app.dialog().file().add_filter(name, ext).blocking_pick_file().and_then(|p| p.into_path().ok()),
                 };
                 let Some(path) = path.map(|p| acgnm_core::paths::canonical(&p)) else { return ok() };
@@ -206,26 +206,14 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
         "player.openFiles" => {
             let files = app.dialog().file().set_title("開啟檔案").add_filter("影片、漫畫、小說、插畫", &VIDEO_FILTER.iter().chain(PAGES_FILTER).chain(TEXT_FILTER).chain(IMAGE_FILTER).copied().collect::<Vec<_>>()).blocking_pick_files().unwrap_or_default();
             let paths: Vec<String> = files.into_iter().filter_map(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned()).collect();
-            match paths.first() {
-                Some(first) => {
-                    let r = player::open_uri(app, first)?;
-                    if r["read"].as_bool() == Some(true) {
-                        return Ok(r);
-                    }
-                    for p in &paths[1..] {
-                        let _ = player::command(app, json!(["loadfile", p, "append"]));
-                    }
-                    Ok(r)
-                }
-                None => ok(),
-            }
+            player::open_files(app, paths)
         }
         "player.cmd" => player::command(app, a["args"].clone()),
         "player.set" => {
             player::set(app, &arg::<String>(a, "name")?, a["value"].clone())?;
             ok()
         }
-        "player.get" => player::ensure_mpv(app)?.get_property(&arg::<String>(a, "name")?),
+        "player.get" => player::running(app)?.get_property(&arg::<String>(a, "name")?),
         "player.stop" => {
             player::stop(app)?;
             ok()
