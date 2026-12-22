@@ -3,7 +3,7 @@
 use crate::db::now;
 use crate::library::Store;
 use crate::parse::parse_filename;
-use crate::provider::{is_torrent, Providers, RemoteItem};
+use crate::provider::{is_torrent, normalize_input, Providers, RemoteItem};
 use anyhow::{bail, Result};
 use regex::Regex;
 use rusqlite::{params, OptionalExtension, Row};
@@ -143,6 +143,7 @@ impl Store {
         if s.url.trim().is_empty() {
             bail!("請填入來源網址");
         }
+        let url = source_url(&s.provider, &s.url)?;
         if !ACTIONS.contains(&s.action.as_str()) {
             bail!("未知的動作 {}", s.action);
         }
@@ -155,18 +156,19 @@ impl Store {
             self.conn.execute(
                 "INSERT INTO subscriptions (work_id, season_id, provider, url, include_pattern, exclude_pattern, action, target_dir, enabled, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![s.work_id, s.season_id, s.provider, s.url.trim(), s.include_pattern, s.exclude_pattern, s.action, s.target_dir, s.enabled, now()],
+                params![s.work_id, s.season_id, s.provider, url, s.include_pattern, s.exclude_pattern, s.action, s.target_dir, s.enabled, now()],
             )?;
             self.get_subscription(self.conn.last_insert_rowid())
         } else {
             // Another source or other rules bring up old items never seen before: the next check is a first check again.
+            // An address an older version stored as it was typed is still the same source.
             self.conn.execute(
-                "UPDATE subscriptions SET last_checked=NULL, last_error='' WHERE id=?1 AND NOT (provider=?2 AND url=?3 AND include_pattern=?4 AND exclude_pattern=?5)",
-                params![s.id, s.provider, s.url.trim(), s.include_pattern, s.exclude_pattern],
+                "UPDATE subscriptions SET last_checked=NULL, last_error='' WHERE id=?1 AND NOT (provider=?2 AND url IN (?3, ?6) AND include_pattern=?4 AND exclude_pattern=?5)",
+                params![s.id, s.provider, url, s.include_pattern, s.exclude_pattern, s.url.trim()],
             )?;
             self.conn.execute(
                 "UPDATE subscriptions SET season_id=?2, provider=?3, url=?4, include_pattern=?5, exclude_pattern=?6, action=?7, target_dir=?8, enabled=?9 WHERE id=?1",
-                params![s.id, s.season_id, s.provider, s.url.trim(), s.include_pattern, s.exclude_pattern, s.action, s.target_dir, s.enabled],
+                params![s.id, s.season_id, s.provider, url, s.include_pattern, s.exclude_pattern, s.action, s.target_dir, s.enabled],
             )?;
             self.get_subscription(s.id)
         }
@@ -236,6 +238,14 @@ impl Store {
             self.update_media_meta(media.id, None, Some(d))?;
         }
         Ok(media.id)
+    }
+}
+
+/// The address of a list to read, as typed. `provider` may be empty; a plugin can have addresses of its own kind.
+pub fn source_url(provider: &str, typed: &str) -> Result<String> {
+    match normalize_input(typed) {
+        Err(_) if provider.starts_with("plugin:") && !typed.trim().is_empty() => Ok(typed.trim().to_string()),
+        r => r,
     }
 }
 
@@ -451,6 +461,19 @@ mod tests {
         let loose = edit(&|s| s.exclude_pattern = "720p".into());
         assert!(apply(&store, &loose, vec![item("3", "Show - 03")]).unwrap().new_items.is_empty());
         assert_eq!(apply(&store, &loose, vec![item("4", "Show - 04")]).unwrap().new_items.len(), 1);
+    }
+
+    #[test]
+    fn typed_source_address() {
+        let (store, _, sub) = store_with("feed", "notify");
+        let save = |provider: &str, url: &str| store.save_subscription(&Subscription { provider: provider.into(), url: url.into(), ..store.get_subscription(sub.id).unwrap() }).map(|s| s.url);
+        assert_eq!(save("youtube", " www.youtube.com/playlist?list=x ").unwrap(), "https://www.youtube.com/playlist?list=x");
+        assert_eq!(save("plugin:x", "show:12").unwrap(), "show:12");
+        assert!(save("feed", "show 12").is_err());
+        // Stored without https:// before: saving it again is no reason for a new baseline.
+        store.conn.execute("UPDATE subscriptions SET provider='youtube', url='youtu.be/x', last_checked=5", []).unwrap();
+        assert_eq!(save("youtube", "youtu.be/x").unwrap(), "https://youtu.be/x");
+        assert_eq!(store.get_subscription(sub.id).unwrap().last_checked, Some(5));
     }
 
     #[test]

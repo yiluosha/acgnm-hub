@@ -49,7 +49,7 @@
   "episode": 5, "season": 2, "published": 1734000000, "duration": 1440, "thumbnail": null }
 ```
 
-`guid` 用來判斷是不是新集數，同一集每次都要回一樣的值。`episode` 沒填時 App 會試著從標題解析。
+`guid` 用來判斷是不是新集數，同一集每次都要回一樣的值。`episode`、`season` 沒填的，App 會各自試著從標題解析。
 
 完整範例：[`plugins/example-python`](../plugins/example-python)。
 

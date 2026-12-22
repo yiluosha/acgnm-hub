@@ -27,6 +27,8 @@ use std::collections::BTreeMap;
 
 /// Bump when the trigger text below changes; triggers are recreated on the next start.
 const TRIGGERS_VERSION: i64 = 3;
+/// `sync_log.field` of a tombstone's mark that the user removed something with files, see `Store::mark_removed`.
+const REMOVED: &str = "removed";
 /// A device whose clock is further ahead than this is refused, or its edits would win for years.
 const MAX_AHEAD_MS: i64 = 24 * 3600 * 1000;
 
@@ -376,6 +378,9 @@ pub struct SyncRow {
     pub c: Clock,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub del: bool,
+    /// With `del`: removed by the user, not by tidying up. Files below it are not to be filed again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub floor: i64,
     /// Every field with its own clock.
@@ -490,7 +495,7 @@ impl Store {
     /// One row with its clocks, or its tombstone. None if it vanished together with its parent.
     fn sync_row(&self, t: &Table, key: &str) -> Result<Option<SyncRow>> {
         let log = self.sync_log(t.name, key)?.unwrap_or_default();
-        let mut row = SyncRow { t: t.name.into(), k: key.into(), c: log.clock.clone(), del: log.deleted, floor: log.floor, f: BTreeMap::new() };
+        let mut row = SyncRow { t: t.name.into(), k: key.into(), c: log.clock.clone(), del: log.deleted, removed: log.deleted && log.own.contains_key(REMOVED), floor: log.floor, f: BTreeMap::new() };
         if !log.deleted {
             let Some(values) = self.sync_read(t, key)? else { return Ok(None) };
             for (f, (vals, is_default)) in t.fields.iter().zip(values) {
@@ -897,17 +902,34 @@ impl Store {
                 return Ok(());
             }
             if let Some((wh, args)) = self.locate(t.name, &key)? {
-                self.hide_files(t.name, &key, &r.c)?;
+                if r.removed {
+                    self.hide_files(t.name, &key, &r.c)?;
+                }
                 self.conn.execute(&format!("DELETE FROM {} AS x WHERE {wh}", t.name), rusqlite::params_from_iter(args))?;
                 rep.deleted += 1;
             }
         }
         let seq = self.bump_seq()?;
         self.conn.execute("DELETE FROM sync_log WHERE tbl=?1 AND key=?2", [t.name, &key])?;
-        self.write_log(t.name, &key, "", &r.c, seq, true, 0)
+        self.write_log(t.name, &key, "", &r.c, seq, true, 0)?;
+        if r.removed {
+            self.write_log(t.name, &key, REMOVED, &r.c, seq, true, 0)?;
+        }
+        Ok(())
     }
 
-    /// Files this device has below something deleted elsewhere, which that device may not know about: like
+    /// Mark the tombstone of something the user just deleted together with its files. Merging, moving files and
+    /// forgetting missing ones leave tombstones too, but those must not hide a file another device still has.
+    pub(crate) fn mark_removed(&self, t: &str, uid: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO sync_log (tbl, key, field, clock, device, seq, deleted)
+             SELECT tbl, key, ?3, clock, device, seq, 1 FROM sync_log WHERE tbl=?1 AND key=?2 AND field='' AND deleted=1",
+            [t, uid, REMOVED],
+        )?;
+        Ok(())
+    }
+
+    /// Files this device has below something the user removed elsewhere, which that device may not know about: like
     /// after deleting it here, a scan must not bring them back. With the deletion's clock, so all agree.
     fn hide_files(&self, t: &str, uid: &str, c: &Clock) -> Result<()> {
         let below = match t {

@@ -383,6 +383,38 @@ fn browsing_continues_while_the_laptop_is_busy() {
 }
 
 #[test]
+fn managing_devices_while_the_laptop_is_busy() {
+    let e = Env::new();
+    let (t, other) = (e.pair(), e.pair());
+    let ids: Vec<i64> = [&t, &other].iter().map(|t| lock(&e.share.devices).by_token(t).unwrap().id).collect();
+    let code = {
+        let p = Pairing::new();
+        let c = p.code.clone();
+        *lock(&e.share.pairing) = Some(p);
+        c
+    };
+    std::thread::scope(|s| {
+        let busy = e.store.lock().unwrap(); // like during a folder scan
+        let e = &e;
+        let id = ids[0];
+        let renamed = s.spawn(move || e.share.rename(id, "客廳").unwrap());
+        let revoked = s.spawn(|| e.share.revoke(ids[1]).unwrap());
+        let paired = s.spawn(move || e.post("/api/pair", "", json!({ "code": code, "name": "新平板" })).status);
+        std::thread::sleep(Duration::from_millis(300)); // now all three wait for the library
+        let free = e.share.devices.try_lock().is_ok(); // checked before asserting: a panic here would hang the scope
+        let status = if free { e.call(&t, "works.list", json!({})).status } else { 0 };
+        let out = if free { e.call(&other, "works.list", json!({})).status } else { 0 };
+        drop(busy);
+        renamed.join().unwrap();
+        revoked.join().unwrap();
+        assert_eq!(paired.join().unwrap(), 200);
+        assert_eq!((free, status, out), (true, 200, 401), "requests go on, and the revoked device is out at once");
+    });
+    assert_eq!(e.call(&t, "app.info", json!({})).json()["device"], "客廳");
+    assert_eq!(e.share.status().unwrap()["devices"].as_array().unwrap().len(), 2);
+}
+
+#[test]
 fn oversized_and_broken_requests() {
     let e = Env::new();
     let t = e.pair();

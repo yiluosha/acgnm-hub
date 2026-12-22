@@ -408,6 +408,167 @@ fn merging_books_joins_volumes_and_language_versions_only() {
     assert_eq!(count(ja), [2], "another book stays its own");
 }
 
+/// A work with these seasons: (number, title, kind, episode numbers). Every episode gets a file of its own.
+fn work_with(s: &Store, title: &str, seasons: &[(i64, &str, &str, &[i64])]) -> i64 {
+    let w = s.create_work("anime", title).unwrap().id;
+    for (i, (number, name, kind, eps)) in seasons.iter().enumerate() {
+        let se = s.add_season(w, Some(*number), name, kind).unwrap().id;
+        for n in *eps {
+            // 0: a film or opening, which has no number.
+            let e = s.add_episode(se, (*n > 0).then_some(*n as f64), "", if *kind == "movie" { "movie" } else { "main" }).unwrap().id;
+            let m = s.get_or_create_media("local", &format!("/{title}/{i}-{n}.mkv"), "").unwrap().id;
+            s.attach_media(m, Some(e)).unwrap();
+        }
+    }
+    w
+}
+
+/// The seasons of a work, with how many files each episode has.
+fn shape(s: &Store, w: i64) -> Vec<(String, Vec<usize>)> {
+    s.season_views(w).unwrap().into_iter().map(|x| (x.season.title, x.episodes.iter().map(|e| e.media.len()).collect())).collect()
+}
+
+fn shaped(want: &[(&str, &[usize])]) -> Vec<(String, Vec<usize>)> {
+    want.iter().map(|(t, n)| (t.to_string(), n.to_vec())).collect()
+}
+
+#[test]
+fn merging_keeps_the_chapters_of_each_volume_apart() {
+    let volumes: &[(i64, &str, &str, &[i64])] = &[(1, "第 1 卷", "chapter", &[1, 2]), (2, "第 2 卷", "chapter", &[1, 2])];
+    let loose: &[(i64, &str, &str, &[i64])] = &[(1, "", "chapter", &[1, 2])];
+    let kept: &[(&str, &[usize])] = &[("", &[1, 1]), ("第 1 卷", &[1, 1]), ("第 2 卷", &[1, 1])];
+    for (into, from) in [(loose, volumes), (volumes, loose), (loose, &volumes[..1])] {
+        let s = store();
+        let (a, b) = (work_with(&s, "甲", into), work_with(&s, "乙", from));
+        s.merge_works(a, b).unwrap();
+        let mut got = shape(&s, a);
+        got.sort();
+        assert_eq!(got, shaped(&kept[..into.len() + from.len()]));
+    }
+    // The same lists on both sides are the same, also beside an untitled one.
+    let s = store();
+    let a = work_with(&s, "甲", &[(1, "", "chapter", &[1]), (2, "第 2 卷", "chapter", &[1, 2])]);
+    let b = work_with(&s, "乙", volumes);
+    s.merge_works(a, b).unwrap();
+    assert_eq!(shape(&s, a), shaped(&[("", &[1]), ("第 1 卷", &[1, 1]), ("第 2 卷", &[2, 2])]));
+}
+
+#[test]
+fn merging_guesses_no_season() {
+    let one: &[(i64, &str, &str, &[i64])] = &[(1, "", "tv", &[1, 2])];
+    let named: &[(i64, &str, &str, &[i64])] = &[(1, "TV", "tv", &[1, 2]), (1, "Recap", "tv", &[1])];
+    let merged = |into, from| {
+        let s = store();
+        let (a, b) = (work_with(&s, "Show", into), work_with(&s, "別名", from));
+        if let Some(tv) = s.seasons(b).unwrap().iter().find(|x| x.title == "TV") {
+            s.update_season(tv.id, &SeasonPatch { year: Some(Some(2020)), ..Default::default() }).unwrap();
+        }
+        s.merge_works(a, b).unwrap();
+        (shape(&s, a), s.seasons(a).unwrap().iter().map(|x| x.year).collect::<Vec<_>>())
+    };
+    // Which of the two would the untitled one be? A year isn't lost either.
+    assert_eq!(merged(one, named), (shaped(&[("", &[1, 1]), ("TV", &[1, 1]), ("Recap", &[1])]), vec![None, Some(2020), None]));
+    assert_eq!(merged(named, one).0, shaped(&[("TV", &[1, 1]), ("Recap", &[1]), ("別名", &[1, 1])]), "named after its work beside others of that number");
+    // Only one it can be.
+    assert_eq!(merged(one, &named[..1]), (shaped(&[("TV", &[2, 2])]), vec![Some(2020)]));
+    // A series and a film are not the same season 1.
+    assert_eq!(merged(one, &[(1, "", "movie", &[0])]).0, shaped(&[("", &[1, 1]), ("別名", &[1])]));
+
+    // The same show whose year says otherwise.
+    let s = store();
+    let (a, b) = (work_with(&s, "Show", one), work_with(&s, "Show (2024)", one));
+    for (w, y) in [(a, 1998), (b, 2024)] {
+        s.update_season(s.seasons(w).unwrap()[0].id, &SeasonPatch { year: Some(Some(y)), ..Default::default() }).unwrap();
+    }
+    s.merge_works(a, b).unwrap();
+    assert_eq!(shape(&s, a), shaped(&[("", &[1, 1]), ("Show (2024)", &[1, 1])]));
+}
+
+#[test]
+fn merging_two_films_keeps_both() {
+    let film: &[(i64, &str, &str, &[i64])] = &[(1, "", "movie", &[0])];
+    let s = store();
+    let (a, b) = (work_with(&s, "Film One", film), work_with(&s, "Film Two", film));
+    let episode = |w: i64| s.season_views(w).unwrap()[0].episodes[0].episode.id;
+    s.set_rating("episode", episode(a), Some(9.0)).unwrap();
+    s.set_rating("episode", episode(b), Some(3.0)).unwrap();
+    s.set_watched("episode", episode(b), true).unwrap();
+    s.merge_works(a, b).unwrap();
+    let got = s.season_views(a).unwrap();
+    let each: Vec<_> = got.iter().flat_map(|x| x.episodes.iter().map(|e| (x.season.title.as_str(), e.score, e.progress.is_some(), e.media.len()))).collect();
+    assert_eq!(each, [("", Some(9.0), false, 1), ("Film Two", Some(3.0), true, 1)]);
+
+    // Known by a common name: two copies of one film.
+    let c = work_with(&s, "電影一", film);
+    s.update_work(c, &WorkPatch { title_alt: Some(vec!["Film Three".into()]), ..Default::default() }).unwrap();
+    let d = work_with(&s, "Film Three", film);
+    s.merge_works(c, d).unwrap();
+    assert_eq!(shape(&s, c), shaped(&[("", &[2])]));
+    // Unless it is a remake.
+    let (e, f) = (work_with(&s, "Dune", film), work_with(&s, "Dune!", film));
+    for (w, y) in [(e, 1984), (f, 2021)] {
+        s.update_work(w, &WorkPatch { year: Some(Some(y)), ..Default::default() }).unwrap();
+    }
+    s.merge_works(e, f).unwrap();
+    assert_eq!(shape(&s, e), shaped(&[("", &[1]), ("Dune!", &[1])]));
+}
+
+#[test]
+fn merging_guesses_no_episode() {
+    let s = store();
+    let show: &[(i64, &str, &str, &[i64])] = &[(1, "", "tv", &[0, 1, 2])];
+    let (a, b) = (work_with(&s, "Show", show), work_with(&s, "Other", show));
+    let name = |w: i64, title: &str| {
+        let e = s.season_views(w).unwrap()[0].episodes[1].episode.id;
+        s.update_episode(e, None, Some(title.into()), None, None).unwrap();
+    };
+    name(a, "Pilot");
+    name(b, "Finale");
+    s.merge_works(a, b).unwrap();
+    let got: Vec<_> = s.season_views(a).unwrap()[0].episodes.iter().map(|e| (e.episode.number, e.episode.title.clone(), e.media.len())).collect();
+    let row = |n: Option<f64>, t: &str, m| (n, t.to_string(), m);
+    // Another name or no number at all: not the same. The unnumbered one is named after its old work.
+    assert_eq!(got, [row(Some(1.0), "", 2), row(Some(2.0), "Pilot", 1), row(Some(2.0), "Finale", 1), row(None, "", 1), row(None, "Other", 1)]);
+}
+
+#[test]
+fn a_file_known_through_a_link_keeps_its_record() {
+    let t = tempfile::tempdir().unwrap();
+    let (real, link) = (t.path().join("real"), t.path().join("library"));
+    std::fs::create_dir(&real).unwrap();
+    std::fs::write(real.join("05.mkv"), b"x").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    // A junction: symlinks need special rights on Windows.
+    #[cfg(windows)]
+    assert!(crate::provider::quiet_command("cmd").arg("/c").arg("mklink").arg("/J").arg(&link).arg(&real).output().unwrap().status.success());
+    let s = store();
+    let uri = |p: &str| s.known_uri(p, crate::provider::normalize_input(p).unwrap()).unwrap();
+    let given = link.join("05.mkv").to_string_lossy().into_owned();
+    let resolved = crate::paths::canonical(&real.join("05.mkv")).to_string_lossy().into_owned();
+    assert_eq!(uri(&given), resolved, "not known yet");
+    s.get_or_create_media("local", &given, "").unwrap(); // as a scan stores it
+    assert_eq!(uri(&given), given);
+    assert_eq!(uri(&format!("\"{given}\"")), given);
+    assert_eq!(uri("https://x/05.mkv"), "https://x/05.mkv");
+}
+
+#[test]
+fn covers_a_backup_names_stay() {
+    let t = tempfile::tempdir().unwrap();
+    let (path, dir) = (t.path().join("library.db"), t.path().join("covers"));
+    std::fs::create_dir(&dir).unwrap();
+    db::create_old(&path, 6).unwrap().execute("INSERT INTO works (id, title, cover, created_at, updated_at) VALUES (1, 'a', 'cover/old.jpg', 1, 1)", []).unwrap();
+    let mut s = Store::new(db::open(&path).unwrap());
+    s.covers_dir = Some(dir.clone());
+    for c in ["old.jpg", "new.jpg", "newer.jpg"] {
+        std::fs::write(dir.join(c), b"x").unwrap();
+        s.update_work(1, &WorkPatch { cover: Some(format!("cover/{c}")), ..Default::default() }).unwrap();
+    }
+    assert!(dir.join("old.jpg").exists(), "library-backup-v6.db still shows it");
+    assert!(!dir.join("new.jpg").exists() && dir.join("newer.jpg").exists());
+}
+
 #[test]
 fn a_cover_file_goes_with_its_last_user() {
     let t = tempfile::tempdir().unwrap();
