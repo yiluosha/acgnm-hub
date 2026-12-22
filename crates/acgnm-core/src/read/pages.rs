@@ -181,8 +181,26 @@ pub fn open_zip(path: &Path) -> Result<zip::ZipArchive<BufReader<File>>> {
 }
 
 /// Width and height from an image's header.
-pub fn dimensions<R: std::io::BufRead + std::io::Seek>(r: R) -> Option<(u32, u32)> {
-    image::ImageReader::new(r).with_guessed_format().ok()?.into_dimensions().ok()
+pub fn dimensions<R: std::io::BufRead + std::io::Seek>(mut r: R) -> Option<(u32, u32)> {
+    if let Ok(d) = image::ImageReader::new(&mut r).with_guessed_format().ok()?.into_dimensions() {
+        return Some(d);
+    }
+    r.rewind().ok()?;
+    let mut head = vec![];
+    r.take(64 << 10).read_to_end(&mut head).ok()?;
+    avif_size(&head)
+}
+
+/// The image library here can't read AVIF, but its size stands in plain "ispe" boxes: one for the picture, and
+/// perhaps smaller ones for its tiles or thumbnail.
+fn avif_size(head: &[u8]) -> Option<(u32, u32)> {
+    if head.get(4..8)? != b"ftyp" {
+        return None;
+    }
+    let num = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+    let size = head.windows(16).filter(|w| w.starts_with(b"ispe")).map(|w| (num(&w[8..]), num(&w[12..]))).max_by_key(|&(w, h)| w as u64 * h as u64)?;
+    let turned = head.windows(5).any(|w| w.starts_with(b"irot") && w[4] & 1 == 1);
+    Some(if turned { (size.1, size.0) } else { size })
 }
 
 /// Images directly in a folder.

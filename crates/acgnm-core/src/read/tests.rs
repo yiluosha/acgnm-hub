@@ -336,6 +336,21 @@ fn hostile_archives() {
     assert!(t0.elapsed().as_secs() < 5);
 }
 
+#[test]
+fn avif_pages_have_a_size() {
+    let mut b = b"\0\0\0\x1cftypavif\0\0\0\0avifmif1miaf\0\0\0\0meta".to_vec();
+    for (w, h) in [(512u32, 512u32), (2000, 1400)] {
+        b.extend(b"\0\0\0\x14ispe\0\0\0\0");
+        b.extend(w.to_be_bytes().into_iter().chain(h.to_be_bytes()));
+    }
+    let size = |b: &[u8]| pages::dimensions(std::io::Cursor::new(b));
+    assert_eq!(size(&b), Some((2000, 1400)));
+    b.extend(b"\0\0\0\x09irot\x01");
+    assert_eq!(size(&b), Some((1400, 2000)));
+    assert_eq!(size(b"\0\0\0\x1cftypavif"), None);
+    assert_eq!(size(b"ispe"), None);
+}
+
 /// Hand-made pairs with one version survive pairs with another.
 #[test]
 fn pins_for_three_versions() {
