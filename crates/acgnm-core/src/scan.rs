@@ -1,7 +1,7 @@
 //! Library folder scanner: walks folders, parses filenames and files new videos into works/seasons/episodes.
 
 use crate::library::{episode_label, Store};
-use crate::parse::{folder_season, is_extras_folder, is_generic_folder, is_video_ext, parse_filename, parse_folder_title};
+use crate::parse::{folder_season, is_extras_folder, is_generic_folder, is_video_ext, leading_text, parse_filename, parse_folder_title};
 use anyhow::Result;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -154,6 +154,7 @@ pub fn scan_with(store: &Store, roots: &[PathBuf], opt: &ScanOptions) -> Result<
     };
     let tx = store.conn.unchecked_transaction()?;
     let mut reach = Reach::default();
+    let mut shelves = HashMap::new();
     for root in roots {
         if !reach.open(root, &mut rep.errors) {
             continue;
@@ -194,7 +195,7 @@ pub fn scan_with(store: &Store, roots: &[PathBuf], opt: &ScanOptions) -> Result<
                 // Known file that was played ad-hoc before: file it now, progress is kept.
             }
             seen.insert(uri);
-            match file_one(store, root, path, opt) {
+            match file_one(store, root, path, &mut shelves, opt) {
                 Ok(Some((created_work, ne))) => {
                     rep.added += 1;
                     if let Some(w) = created_work {
@@ -254,9 +255,28 @@ fn root_names(root: &Path) -> Vec<String> {
     out
 }
 
+/// Whether the files in `dir` that start with their number ("第01話 …") carry the names of shows after it, not of
+/// episodes: a show's name comes back with other numbers, or several shows have the same number.
+fn holds_shows(dir: &Path) -> bool {
+    let files: HashSet<(String, String)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| Path::new(n).extension().is_some_and(|e| is_video_ext(&e.to_string_lossy())))
+        .filter_map(|n| leading_text(&n))
+        .collect();
+    let mut texts: HashMap<&str, usize> = HashMap::new();
+    files.iter().for_each(|(_, t)| *texts.entry(t).or_default() += 1);
+    // A few titles do repeat within a show ("總集篇").
+    let again = files.iter().filter(|(_, t)| texts[t.as_str()] > 1).count();
+    let numbers: HashSet<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+    files.len() > 1 && (again * 2 >= files.len() || numbers.len() == 1)
+}
+
 type Filed = (Option<i64>, Option<NewEpisode>);
 
-fn file_one(store: &Store, root: &Path, path: &Path, opt: &ScanOptions) -> Result<Option<Filed>> {
+fn file_one(store: &Store, root: &Path, path: &Path, shelves: &mut HashMap<PathBuf, bool>, opt: &ScanOptions) -> Result<Option<Filed>> {
     let mark_new = opt.mark_new;
     let file_name = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
     // Parent folder names between root and file, nearest first.
@@ -265,11 +285,15 @@ fn file_one(store: &Store, root: &Path, path: &Path, opt: &ScanOptions) -> Resul
         .parent()
         .map(|p| p.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect())
         .unwrap_or_default();
-    let hint: Vec<&str> = dirs.iter().rev().map(|s| s.as_str()).collect();
+    let dir = path.parent().unwrap_or(root);
+    let shelf = leading_text(&file_name).is_some() && *shelves.entry(dir.to_path_buf()).or_insert_with(|| holds_shows(dir));
+    // Folders of a shelf only say the season or that these are extras.
+    let useful = |d: &&str| !shelf || folder_season(d).is_some() || is_extras_folder(d);
+    let hint: Vec<&str> = dirs.iter().rev().map(|s| s.as_str()).filter(useful).collect();
     let mut parsed = parse_filename(&file_name, &hint);
     // "Frieren/01.mkv" with Frieren itself added: only the folder says which show it is.
     let own = root_names(root);
-    let with_root = parse_filename(&file_name, &hint.iter().copied().chain(own.iter().map(|s| s.as_str())).collect::<Vec<_>>());
+    let with_root = parse_filename(&file_name, &hint.iter().copied().chain(own.iter().map(|s| s.as_str()).filter(useful)).collect::<Vec<_>>());
     if with_root.title != parsed.title {
         parsed = with_root;
     }
@@ -597,6 +621,38 @@ mod tests {
         assert_eq!(episodes(&store, "anime", "Trailer Park Boys"), ["1/main/1×1", "2/main/1×1"]);
         assert_eq!(episodes(&store, "anime", "葬送的芙莉蓮"), ["1/main/1×1", "1/main/2×1"]);
         assert_eq!(episodes(&store, "anime", "Yuru Camp"), ["1/main/1×1", "1/main/2×1"]);
+    }
+
+    /// Works of a new library with these files, each with its episodes.
+    fn filed(root: &str, files: &[&str]) -> Vec<(String, Vec<String>)> {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path().join(root);
+        files.iter().for_each(|f| touch(&r.join(f)));
+        let store = Store::new(db::open_memory().unwrap());
+        scan_folders(&store, &[r], false).unwrap();
+        titles(&store).into_iter().map(|(k, t)| (t.clone(), episodes(&store, &k, &t))).collect()
+    }
+
+    #[test]
+    fn names_that_start_with_the_episode() {
+        let work = |t: &str, e: &[&str]| (t.to_string(), e.iter().map(|e| e.to_string()).collect::<Vec<_>>());
+        let two = [work("搖曳露營", &["1/main/1×1"]), work("葬送的芙莉蓮", &["1/main/1×1"])];
+        for shelf in ["2024年4月新番", "Mine"] {
+            assert_eq!(filed("Anime", &[&format!("{shelf}/第01話 葬送的芙莉蓮.mp4"), &format!("{shelf}/第01話 搖曳露營.mp4")]), two, "{shelf}");
+        }
+        // The names tell what an unknown folder holds, also when it is the scanned one.
+        let show = [work("葬送的芙莉蓮", &["1/main/1×1", "1/main/2×1"])];
+        assert_eq!(filed("Mine", &["第01話 葬送的芙莉蓮.mp4", "第02話 葬送的芙莉蓮.mp4"]), show);
+        assert_eq!(filed("Mine", &["第01話 葬送的芙莉蓮.mp4", "第02話 葬送的芙莉蓮.mp4", "第01話 搖曳露營.mp4"]), [two[0].clone(), show[0].clone()]);
+        assert_eq!(filed("Frieren", &["第01話 出發.mp4", "第02話 總集篇.mp4", "第03話 花.mp4", "第04話 龍.mp4", "第05話 總集篇.mp4"]).len(), 1);
+        assert_eq!(filed("Downloads", &["第二季 第01話 葬送的芙莉蓮.mp4", "第二季 第02話 葬送的芙莉蓮.mp4"]), [work("葬送的芙莉蓮", &["2/main/1×1", "2/main/2×1"])]);
+    }
+
+    #[test]
+    fn extras_stay_out_of_the_episodes() {
+        let files = ["Foo/Foo - 01.mkv", "Foo/Foo OVA Darkness - 01.mkv", "Foo/Foo NCOP Ver 2 - 01.mkv", "Foo/Foo Special S01E01.mkv", "Foo/Foo 第01話 預告.mkv"];
+        assert_eq!(filed("Anime", &files), [("Foo".to_string(), ["1/main/1×1", "0/sp/1×1", "0/ova/1×1", "0/op/1×1", "0/pv/1×1"].map(String::from).to_vec())]);
+        assert_eq!(filed("Anime", &["進撃 第二集 - 05.mkv", "進撃 第二集 - 06.mkv"]), [("進撃 第二集".to_string(), ["1/main/5×1", "1/main/6×1"].map(String::from).to_vec())]);
     }
 
     /// A new file must be found even when the folder's timestamp didn't move (Windows can report the

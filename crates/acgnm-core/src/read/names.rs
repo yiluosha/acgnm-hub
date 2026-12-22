@@ -197,12 +197,19 @@ static FOLDER_VOL: Lazy<Vec<Regex>> = Lazy::new(|| {
     v.push(Regex::new(r"^\s*(\d{1,3})\s*(?:巻|卷|冊|册)").unwrap());
     v
 });
-static MANY: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\d\s*[-~〜–～]\s*(?:第|vol\.?|v)?\s*\d|[全共]\s*\d").unwrap());
+/// Several volumes: "第1-10巻", "v01-v10", "第一卷～第三卷", "第1卷至第3卷", "全10巻".
+static MANY: Lazy<Regex> = Lazy::new(|| {
+    let n = "[\\d零〇一二三四五六七八九十百千]";
+    let mut any = vec![r"\d\s*[-~〜–～]\s*(?:第|vol\.?|v)?\s*\d|[全共]\s*\d".to_string()];
+    // The same unit on both sides: "第二部 - 第一卷" is one volume.
+    any.extend(["[巻卷冊册]", "集", "部"].map(|unit| format!(r"{n}\s*{unit}?\s*(?:[-~〜–—、&+至到]|\bto\s)\s*(?:第|vol(?:ume)?\.?|v)?\s*{n}+\s*(?:{unit}|$|[^\w\s.])")));
+    Regex::new(&format!("(?i){}", any.join("|"))).unwrap()
+});
 static HALF: Lazy<Regex> = Lazy::new(|| Regex::new(r"^\s*[上中下](?:巻|卷|冊|册|集|部|篇)\s*$").unwrap());
 
-/// A folder for a part of the story that has volumes of its own: "第三部".
+/// A folder for a part of the story or a run that has volumes of its own: "第三部", "Batman v2", "Batman Vol. 2 (2011)".
 pub fn is_arc(folder: &str) -> bool {
-    static RE: Lazy<Regex> = Lazy::new(|| Regex::new(&format!(r"第\s*{NUM}\s*[部集]")).unwrap());
+    static RE: Lazy<Regex> = Lazy::new(|| Regex::new(&format!(r"(?i)第\s*{NUM}\s*[部集]|(?:^|[\s_\-\[(])(?:v\d{{1,3}}(?:$|[\s_\-\])])|vol(?:ume)?[\s._]*\d{{1,3}}\s*\((?:19|20)\d{{2}})")).unwrap());
     RE.is_match(folder)
 }
 
@@ -360,8 +367,25 @@ mod tests {
             ("作品名 10巻", None),
             ("第12話", None),
             ("20世紀少年", None),
+            ("第一卷～第三卷", None),
+            ("第一~三卷", None),
+            ("作品 第01巻-第10巻", None),
+            ("作品 [第1巻-第10巻]", None),
+            ("作品 第1卷~第10卷", None),
+            ("第1卷至第3卷", None),
+            ("作品 第一卷至第十卷", None),
+            ("第1至10巻", None),
+            ("第1卷、第2卷", None),
+            ("Vol.1 - Vol.10", None),
+            ("Vol. 1 to Vol. 5", None),
+            ("第3巻 - 10年後", Some(3.0)),
+            ("第3巻 - 2.5次元", Some(3.0)),
+            ("第二卷 一個開始", Some(2.0)),
         ] {
             assert_eq!(folder(name).volume, volume, "{name}");
+        }
+        for (name, arc) in [("JOJO 第三部", true), ("Batman v2 (2011)", true), ("Batman Vol. 2 (2011)", true), ("作品 Vol.02", false), ("作品 第二卷 (2011)", false)] {
+            assert_eq!(is_arc(name), arc, "{name}");
         }
         assert!(folder("上卷").says_nothing());
         assert_eq!(folder("作品名 第二卷").title, "作品名");

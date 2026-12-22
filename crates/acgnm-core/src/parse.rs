@@ -45,8 +45,13 @@ static RE_SEASON_WORD: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(?:\b(?:season|s)\s?(\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th)\s+season\b|第\s*([0-9一二三四五六七八九十]+)\s*[季期部]|([0-9一二三四五六七八九十]+)\s*期\b)").unwrap()
 });
 static RE_CJK_EP: Lazy<Regex> =
-    // Chinese numerals before 回 only at the end of a word: "第一回戦" is part of a title.
-    Lazy::new(|| Regex::new(r"第\s*(?:(\d{1,4}(?:\.\d)?)\s*[話话集回]|([零〇一二三四五六七八九十百千]{1,8})\s*(?:[話话集]|回(?:\s|$|[「『])))").unwrap());
+    Lazy::new(|| Regex::new(r"第\s*(\d{1,4}(?:\.\d)?)\s*[話话集回]").unwrap());
+/// The same in Chinese numerals, only as a word of its own: "第一回戦" and "第四集團" are parts of a title.
+static RE_CN_EP: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(第\s*([零〇一二三四五六七八九十百千]{1,8})\s*[話话集回])(?:$|[^\p{Alphabetic}\p{N}])").unwrap());
+/// "預告", "WEB予告", "次回予告編": the preview of an episode.
+static RE_PREVIEW: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)^(?:web版?|次回|次集|下回|下集|先行|本編|本篇)?(?:預告|预告|予告)(?:編|篇|片|動画|動畫|影片|映像|pv)?\d{0,2}$").unwrap());
 static RE_EP_WORD: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(?:\b(?:ep?|episode)\s?\.?|[#＃])\s?(\d{1,4}(?:\.\d)?)(?:v(\d))?\b").unwrap()
 });
@@ -128,13 +133,20 @@ fn is_tech(tok: &str) -> bool {
     parts.len() > 1 && parts.iter().all(|p| TECH.is_match(p))
 }
 
-/// Folders that hold all kinds of videos, so their name is no show's.
+/// Folders that hold all kinds of videos, so their name is no show's: "Anime", "2024年4月新番", "1080p".
 pub(crate) fn is_generic_folder(name: &str) -> bool {
     const WORDS: &[&str] = &[
         "anime", "animes", "animation", "動畫", "动画", "動漫", "动漫", "アニメ", "新番", "番組", "番组", "video", "videos", "影片", "视频", "視頻", "影音", "movie", "movies", "film",
         "films", "電影", "电影", "映画", "劇場版", "剧场版", "tv", "tv shows", "tv series", "shows", "series", "media", "torrent", "torrents", "complete", "completed", "temp", "tmp",
+        "weekly", "airing", "ongoing", "seasonal", "追番", "music", "音樂", "音乐", "drama", "dramas", "ドラマ", "電視劇", "电视剧", "綜藝", "综艺", "documentary", "紀錄片", "纪录片",
     ];
-    crate::read::names::is_generic(name) || WORDS.contains(&name.trim().to_lowercase().as_str())
+    // A broadcast season is made of nothing but these, and at least one that says so.
+    static AIRED: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?:19|20)\d{2}|新番|番[組组劇剧]|\d月|[春夏秋冬]番").unwrap());
+    static AIRED_WORDS: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)(?:19|20)\d{2}年?|(?:\d{1,2}|[一二三四五六七八九十]{1,2})月|q[1-4]|新番|番[組组劇剧]|動[畫画漫]|动[画漫]|アニメ|anime|spring|summer|autumn|fall|winter|season|[春夏秋冬季期番]|\b\d{1,2}\b").unwrap()
+    });
+    let n = name.trim().to_lowercase();
+    crate::read::names::is_generic(&n) || WORDS.contains(&n.as_str()) || is_tech(&n) || AIRED.is_match(&n) && !AIRED_WORDS.replace_all(&n, " ").contains(char::is_alphanumeric)
 }
 
 /// Folders beside a show's episodes that hold its extras.
@@ -155,8 +167,8 @@ struct Special {
 }
 
 /// The same letters are words of titles too ("Trailer Park Boys", "Special A", "Ed Edd n Eddy").
-/// `numbered`: the episode is known already, so only a tag right before its number counts ("Show OVA - 02").
-/// `sxxeyy`: the name states a regular season and episode.
+/// `numbered`: the episode is known already, so a tag counts right before its number ("Show OVA - 02"), and further
+/// ahead only if it can't be a word ("Show OVA Darkness - 01"). `sxxeyy`: the name states a regular season and episode.
 fn find_special(s: &str, numbered: bool, sxxeyy: bool) -> Option<Special> {
     RE_SPECIAL.captures_iter(s).find_map(|c| {
         let m = c.get(0).unwrap();
@@ -166,9 +178,10 @@ fn find_special(s: &str, numbered: bool, sxxeyy: bool) -> Option<Special> {
         let dashed = before.ends_with(['-', '–', '—']);
         let upper = tag.to_uppercase();
         let word = matches!(upper.as_str(), "SPECIAL" | "MENU" | "PREVIEW" | "TRAILER" | "TEASER");
-        if !word && !matches!(upper.as_str(), "NCOP" | "NCED" | "OVA" | "OAD" | "OAV") {
+        let clear = matches!(upper.as_str(), "NCOP" | "NCED" | "OVA" | "OAD" | "OAV");
+        if !word && !clear {
             // "Ed" and "Op" are names unless something marks them as a tag.
-            let mixed = tag != upper && tag != tag.to_lowercase();
+            let mixed = matches!(tag.as_str(), "Ed" | "Op");
             let attached = !digits.is_empty() && !m.as_str().contains(char::is_whitespace);
             if mixed && !dashed && !attached || tag != upper && before.is_empty() && !last && digits.is_empty() {
                 return None;
@@ -178,7 +191,9 @@ fn find_special(s: &str, numbered: bool, sxxeyy: bool) -> Option<Special> {
             return None; // "The Menu"
         }
         let ok = if numbered {
-            !before.is_empty() && last && !(word && sxxeyy)
+            // Capitals stand out unless the whole name is in capitals.
+            let loud = !word && tag == upper && before.contains(|c: char| c.is_alphabetic() && !c.is_uppercase());
+            !before.is_empty() && (clear || last && !(upper == "MENU" && sxxeyy) || loud && !sxxeyy)
         } else if word {
             let next = rest.split_whitespace().next().unwrap_or("");
             let ends = last || is_tech(next) || !next.starts_with(char::is_alphanumeric);
@@ -198,6 +213,19 @@ fn only_special(t: &str) -> Option<(String, Option<f64>)> {
 /// Parse a filename (with or without extension). `hint_dirs` are parent folder names,
 /// nearest first, used for season/title hints.
 pub fn parse_filename(name: &str, hint_dirs: &[&str]) -> ParsedName {
+    read_name(name, hint_dirs).0
+}
+
+/// For a name that starts with its number ("第05話 …"): that number, and the text after it as a key. The text is
+/// the episode's title or the show's, which only the files beside it can tell.
+pub(crate) fn leading_text(name: &str) -> Option<(String, String)> {
+    let (p, leading) = read_name(name, &[]);
+    let key = title_key(&p.title);
+    (leading && p.episode_kind == "main" && !key.is_empty()).then(|| (format!("{:?} {:?}", p.season, p.episode), key))
+}
+
+/// Also whether the title is only what stands after the episode's number.
+fn read_name(name: &str, hint_dirs: &[&str]) -> (ParsedName, bool) {
     let mut out = ParsedName { episode_kind: "main".into(), ..Default::default() };
     let base = strip_ext(name);
 
@@ -318,19 +346,19 @@ pub fn parse_filename(name: &str, hint_dirs: &[&str]) -> ParsedName {
         let start = c.get(0).unwrap().start();
         s.truncate(start);
     }
-    if let Some(c) = RE_CJK_EP.captures(&s) {
+    if let Some(c) = RE_CJK_EP.captures(&s).filter(|c| !is_part(&s, c.get(0).unwrap().range())) {
         if out.episode.is_none() {
-            out.episode = c.get(1).and_then(|m| m.as_str().parse().ok()).or_else(|| cn_num(c.get(2)?.as_str()).map(f64::from));
+            out.episode = c[1].parse().ok();
         }
         let r = c.get(0).unwrap().range();
-        // What follows is the episode's title, or says that this is its PV.
-        let tail: Vec<&str> = s[r.end..].split_whitespace().collect();
-        if let Some((kind, _)) = tail.first().and_then(|t| only_special(t)).filter(|_| tail[1..].iter().all(|t| is_tech(t))) {
-            out.episode_kind = kind;
-            s.truncate(r.start);
+        if s[r.clone()].ends_with('回') && s[r.end..].starts_with(char::is_alphanumeric) {
+            s.replace_range(r, " "); // "第72回紅白歌合戦" is the show, not an episode's title
         } else {
-            leading = cut_episode(&mut s, r);
+            leading = cut_episode(&mut s, r, &mut out.episode_kind);
         }
+    } else if let Some((n, r)) = cn_episode(&s).filter(|_| out.episode.is_none()) {
+        out.episode = Some(n);
+        leading = cut_episode(&mut s, r, &mut out.episode_kind);
     }
     if let Some(c) = RE_SEASON_WORD.captures(&s) {
         let n = (1..=4).find_map(|i| c.get(i)).and_then(|m| cn_num(m.as_str()));
@@ -354,7 +382,7 @@ pub fn parse_filename(name: &str, hint_dirs: &[&str]) -> ParsedName {
             out.version = c.get(2).and_then(|v| v.as_str().parse().ok());
             let r = c.get(0).unwrap().range();
             if s[r.clone()].starts_with(['#', '＃']) {
-                leading = cut_episode(&mut s, r);
+                leading = cut_episode(&mut s, r, &mut out.episode_kind);
             } else {
                 s.truncate(r.start);
             }
@@ -437,6 +465,9 @@ pub fn parse_filename(name: &str, hint_dirs: &[&str]) -> ParsedName {
         if dp.is_some() {
             continue;
         }
+        if leading && !out.title.is_empty() && is_tech(d) {
+            continue; // "Show/1080p/第05話 ….mkv"
+        }
         if out.title.is_empty() || leading && !is_generic_folder(d) {
             // "Show/SP/01.mkv"
             if is_extras_folder(d) {
@@ -457,18 +488,57 @@ pub fn parse_filename(name: &str, hint_dirs: &[&str]) -> ParsedName {
     if out.episode.is_none() && out.episode_kind == "main" {
         out.episode_kind = "movie".into();
     }
-    out
+    (out, leading)
 }
 
-/// Cut the episode number and the episode's title after it. A name that starts with the number keeps the text
-/// after it, which may be the show (returns true).
-fn cut_episode(s: &mut String, number: std::ops::Range<usize>) -> bool {
-    if clean_title(&s[..number.start]).is_empty() {
-        s.replace_range(number, " ");
-        return true;
+/// "進撃 第2集 - 05", "第4集團 - 05": not the episode, which comes after it.
+fn is_part(s: &str, number: std::ops::Range<usize>) -> bool {
+    let after = &s[number.end..];
+    let rest = after.split_whitespace().filter(|w| !is_tech(w)).collect::<Vec<_>>().join(" ");
+    s[number].ends_with(['集', '回'])
+        && RE_DASH_EP.is_match(&format!("{after} "))
+        && (after.starts_with(char::is_alphanumeric) || RE_NUM_ONLY.is_match(rest.trim_start_matches(['-', '–', '—', ' '])))
+}
+
+/// An episode in Chinese numerals, unless another number says it: "進撃 第二集 - 05" is episode 5 of part two.
+fn cn_episode(s: &str) -> Option<(f64, std::ops::Range<usize>)> {
+    let c = RE_CN_EP.captures(s)?;
+    let r = c.get(1)?.range();
+    let after = s[r.end..].split_whitespace().filter(|w| !is_tech(w)).collect::<Vec<_>>().join(" ");
+    let other = RE_DASH_EP.is_match(&format!("{s} ")) || RE_EP_WORD.is_match(s) || RE_NUM_ONLY.is_match(&after);
+    Some((cn_num(&c[2]).filter(|_| !other)?.into(), r))
+}
+
+/// Cut the episode number and the episode's title after it, which may also say that this is its PV or preview.
+/// When nothing before the number names a show, the text after it may, so it is kept (returns true).
+fn cut_episode(s: &mut String, number: std::ops::Range<usize>, kind: &mut String) -> bool {
+    let mut after: Vec<&str> = s[number.end..].split_whitespace().collect();
+    while after.last().is_some_and(|w| is_tech(w)) {
+        after.pop();
     }
+    if let Some((k, _)) = after.first().and_then(|w| only_special(w)).filter(|_| after.len() == 1) {
+        *kind = k;
+        after.clear();
+    } else if let Some(i) = [0, after.len().saturating_sub(1)].into_iter().find(|i| after.get(*i).is_some_and(|w| RE_PREVIEW.is_match(w))) {
+        *kind = "pv".into();
+        after.remove(i);
+    }
+    let after = after.join(" ");
     s.truncate(number.start);
-    false
+    if RE_SEASON_WORD.find(&after).is_some_and(|m| m.len() == after.len()) {
+        *s = format!("{s} {after}"); // "作品 第05話 第二季"
+        return false;
+    }
+    let before = clean_title(&RE_SEASON_WORD.replace_all(s, " "));
+    let special = only_special(&before);
+    let leading = before.is_empty() || special.is_some() || is_generic_folder(&before);
+    if leading {
+        if let Some((k, _)) = special.filter(|_| kind == "main") {
+            *kind = k; // "SP 第01話 …"
+        }
+        *s = format!("{s} {after}");
+    }
+    leading
 }
 
 fn special_kind(tag: &str) -> String {
@@ -728,7 +798,7 @@ mod tests {
             ("Evangelion 3.0+1.0 (2021) [1080p].mkv", "Evangelion 3.0+1.0", None, None, "movie"),
             ("Kimetsu no Yaiba - Mugen Ressha-hen (2020).mkv", "Kimetsu no Yaiba - Mugen Ressha-hen", None, None, "movie"),
             ("JOJO的奇妙冒險 第五部 第05話 標題.mkv", "JOJO的奇妙冒險", Some(5), Some(5.0), "main"),
-            ("一期一會 第03話 二期.mkv", "一期一會", None, Some(3.0), "main"),
+            ("一期一會 第03話 二期.mkv", "一期一會", Some(2), Some(3.0), "main"),
             ("Opus.COLORs - 03.mkv", "Opus.COLORs", None, Some(3.0), "main"),
             ("Edens Zero - 05.mkv", "Edens Zero", None, Some(5.0), "main"),
             ("Spy x Family - 05.mkv", "Spy x Family", None, Some(5.0), "main"),
@@ -738,10 +808,87 @@ mod tests {
             ("Show CM Collection 01.mkv", "Show", None, None, "pv"),
             ("Preview of Love S01E03.mkv", "Preview of Love", Some(1), Some(3.0), "main"),
             ("Teaser Girl 03.mkv", "Teaser Girl", None, Some(3.0), "main"),
+            // A tag with words before the number.
+            ("To Love-Ru OVA Darkness - 01.mkv", "To Love-Ru", None, Some(1.0), "ova"),
+            ("To Love-Ru OVA Darkness S01E01.mkv", "To Love-Ru", Some(1), Some(1.0), "ova"),
+            ("Show Ova Darkness - 01.mkv", "Show", None, Some(1.0), "ova"),
+            ("Show OVA II - 01.mkv", "Show", None, Some(1.0), "ova"),
+            ("Show OVA Vol 1 - 01.mkv", "Show", None, Some(1.0), "ova"),
+            ("Show OVA2 The Return - 02.mkv", "Show", None, Some(2.0), "ova"),
+            ("[G] Show NCOP Ver 2 - 01.mkv", "Show", None, Some(1.0), "op"),
+            ("Show OP Ver 2 - 01.mkv", "Show", None, Some(1.0), "op"),
+            ("Show SP Disc - 01.mkv", "Show", None, Some(1.0), "sp"),
+            ("[Group] Show CM Collection [01].mkv", "Show", None, Some(1.0), "pv"),
+            ("Show Special S01E01.mkv", "Show", Some(1), Some(1.0), "sp"),
+            ("Show Sp 01.mkv", "Show", None, Some(1.0), "sp"),
+            ("Show Ona 01.mkv", "Show", None, Some(1.0), "ova"),
+            ("SWORD ART OP ONLINE - 03.mkv", "SWORD ART OP ONLINE", None, Some(3.0), "main"),
+            ("The Special Unit - 05.mkv", "The Special Unit", None, Some(5.0), "main"),
+            ("Secret Menu S01E01.mkv", "Secret Menu", Some(1), Some(1.0), "main"),
+            ("SP×FAMILY - 01.mkv", "SP×FAMILY", None, Some(1.0), "main"),
+            // Nothing that names a show before the number.
+            ("第二季 第05話 葬送的芙莉蓮.mp4", "葬送的芙莉蓮", Some(2), Some(5.0), "main"),
+            ("第2期 第05話 葬送的芙莉蓮 [1080p].mp4", "葬送的芙莉蓮", Some(2), Some(5.0), "main"),
+            ("S2 第05話 葬送的芙莉蓮.mp4", "葬送的芙莉蓮", Some(2), Some(5.0), "main"),
+            ("第一季 第一集 西遊記.mp4", "西遊記", Some(1), Some(1.0), "main"),
+            ("動畫 第05話 葬送的芙莉蓮.mp4", "動畫 葬送的芙莉蓮", None, Some(5.0), "main"),
+            ("SP 第01話 葬送的芙莉蓮.mp4", "SP 葬送的芙莉蓮", None, Some(1.0), "sp"),
+            ("第05話 1080p.mp4", "", None, Some(5.0), "main"),
+            ("Show 第05話 第二季.mp4", "Show", Some(2), Some(5.0), "main"),
+            // Chinese numerals, and parts that aren't the episode.
+            ("進撃の巨人 第二集 - 05.mkv", "進撃の巨人 第二集", None, Some(5.0), "main"),
+            ("進撃 第二集 05 [1080p].mkv", "進撃 第二集", None, Some(5.0), "main"),
+            ("[G] 進撃 第二集 [05][1080p].mkv", "進撃 第二集", None, Some(5.0), "main"),
+            ("進撃 第二集 EP05.mkv", "進撃 第二集", None, Some(5.0), "main"),
+            ("進撃 第二集 S01E05.mkv", "進撃 第二集", Some(1), Some(5.0), "main"),
+            ("進撃 第二集 第05話 標題.mkv", "進撃 第二集", None, Some(5.0), "main"),
+            ("進撃 第2集 - 05 [1080p].mkv", "進撃 第2集", None, Some(5.0), "main"),
+            ("銀河英雄傳說 第四集團 - 05.mkv", "銀河英雄傳說 第四集團", None, Some(5.0), "main"),
+            ("銀河英雄傳說 第4集團 - 05.mkv", "銀河英雄傳說 第4集團", None, Some(5.0), "main"),
+            ("天下第一話劇團.mp4", "天下第一話劇團", None, None, "movie"),
+            ("はじめの一歩 第一回戦 - 03.mkv", "はじめの一歩 第一回戦", None, Some(3.0), "main"),
+            ("NHK 第72回紅白歌合戦.mp4", "NHK 紅白歌合戦", None, Some(72.0), "main"),
+            ("西遊記 第1回 標題.mp4", "西遊記", None, Some(1.0), "main"),
+            ("西遊記 第一回：標題.mp4", "西遊記", None, Some(1.0), "main"),
+            ("葬送的芙莉蓮 第五話「旅立ち」.mp4", "葬送的芙莉蓮", None, Some(5.0), "main"),
+            ("葬送的芙莉蓮 第五話 旅立ち 2.mp4", "葬送的芙莉蓮", None, Some(5.0), "main"),
+            // Previews.
+            ("葬送的芙莉蓮 第05話 預告.mp4", "葬送的芙莉蓮", None, Some(5.0), "pv"),
+            ("葬送的芙莉蓮 第05話 予告編.mp4", "葬送的芙莉蓮", None, Some(5.0), "pv"),
+            ("葬送的芙莉蓮 第05話 WEB予告 [1080p].mp4", "葬送的芙莉蓮", None, Some(5.0), "pv"),
+            ("葬送的芙莉蓮 第05話 次回予告.mp4", "葬送的芙莉蓮", None, Some(5.0), "pv"),
+            ("葬送的芙莉蓮 第05話 旅立ち 予告.mp4", "葬送的芙莉蓮", None, Some(5.0), "pv"),
+            ("葬送的芙莉蓮 第五話 预告.mp4", "葬送的芙莉蓮", None, Some(5.0), "pv"),
+            ("葬送的芙莉蓮 第05話 予告状.mp4", "葬送的芙莉蓮", None, Some(5.0), "main"),
+            ("第05話 葬送的芙莉蓮 預告.mp4", "葬送的芙莉蓮", None, Some(5.0), "pv"),
+            ("Yuru Camp #05 予告.mkv", "Yuru Camp", None, Some(5.0), "pv"),
         ];
         for (name, title, season, episode, kind) in table {
             let r = p(name);
             assert_eq!((r.title.as_str(), r.season, r.episode, r.episode_kind.as_str()), (*title, *season, *episode, *kind), "{name}");
+        }
+    }
+    #[test]
+    fn folders_name_the_show_or_are_shelves() {
+        let own = "葬送的芙莉蓮";
+        #[rustfmt::skip]
+        let table: &[(&str, &[&str], &str)] = &[
+            ("第01話 葬送的芙莉蓮.mp4", &["2024年4月新番"], own),
+            ("第01話 葬送的芙莉蓮.mp4", &["四月新番"], own),
+            ("第01話 葬送的芙莉蓮.mp4", &["2024年春季新番"], own),
+            ("第01話 葬送的芙莉蓮.mp4", &["2024 Spring Anime"], own),
+            ("第01話 葬送的芙莉蓮.mp4", &["2024-04"], own),
+            ("第01話 葬送的芙莉蓮.mp4", &["Weekly"], own),
+            ("第01話 葬送的芙莉蓮.mp4", &["1080p"], own),
+            ("第二季 第01話 葬送的芙莉蓮.mp4", &["Anime"], own),
+            ("第01話 旅立ち.mp4", &["1080p", "Frieren"], "Frieren"),
+            ("第二季 第01話 旅立ち.mp4", &["Frieren"], "Frieren"),
+            ("第01話 旅立ち.mp4", &["4月は君の嘘"], "4月は君の嘘"),
+            ("第01話 旅立ち.mp4", &["BLEACH 2024"], "BLEACH 2024"),
+            ("第01話 旅立ち.mp4", &["2.5次元の誘惑"], "2.5次元の誘惑"),
+        ];
+        for (name, dirs, title) in table {
+            assert_eq!(parse_filename(name, dirs).title, *title, "{name} in {dirs:?}");
         }
     }
     #[test]

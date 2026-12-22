@@ -14,7 +14,7 @@ use crate::scan::{skip_entry, NewEpisode, Reach, ScanOptions, ScanReport};
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -34,6 +34,8 @@ struct Known {
     missing: bool,
     filed: bool,
     hidden: bool,
+    /// The number of the volume it is filed as.
+    volume: Option<f64>,
 }
 
 /// One volume, chapter, book or picture found on disk.
@@ -54,8 +56,8 @@ pub fn scan_reading_with(store: WithStore, folders: &[ReadFolder], opt: &ScanOpt
     let started = std::time::Instant::now();
     let mut rep = ScanReport::default();
     let known: HashMap<String, Known> = ask(store, |s| {
-        let mut st = s.conn.prepare("SELECT uri, id, missing, episode_id IS NOT NULL, hidden FROM media WHERE source='local' AND format<>''")?;
-        let rows = st.query_map([], |r| Ok((r.get(0)?, Known { id: r.get(1)?, missing: r.get(2)?, filed: r.get(3)?, hidden: r.get(4)? })))?;
+        let mut st = s.conn.prepare("SELECT m.uri, m.id, m.missing, m.episode_id IS NOT NULL, m.hidden, CASE WHEN s.kind='volume' THEN e.number END FROM media m LEFT JOIN episodes e ON e.id=m.episode_id LEFT JOIN seasons s ON s.id=e.season_id WHERE m.source='local' AND m.format<>''")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, Known { id: r.get(1)?, missing: r.get(2)?, filed: r.get(3)?, hidden: r.get(4)?, volume: r.get(5)? })))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     })?;
     let mut seen: HashSet<String> = HashSet::new();
@@ -85,7 +87,7 @@ pub fn scan_reading_with(store: WithStore, folders: &[ReadFolder], opt: &ScanOpt
                 }
             }
         }
-        let numbering = if f.kind == "illustration" { Numbering::default() } else { Numbering::of(f, &units, &parts) };
+        let numbering = if f.kind == "illustration" { Numbering::default() } else { Numbering::of(f, &units, &parts, &known) };
         let mut fresh: Vec<Unit> = vec![];
         for u in units {
             rep.scanned += 1;
@@ -256,10 +258,14 @@ struct Numbering {
     chapters: HashSet<PathBuf>,
     /// Works whose chapters start again in every volume, by folder and file title.
     restarts: HashSet<(String, String)>,
+    /// Folders of one volume whose files the library has as volumes, from before they were read as chapters.
+    kept: HashSet<PathBuf>,
+    /// The volume each file belongs to.
+    volumes: HashMap<String, f64>,
 }
 
 impl Numbering {
-    fn of(f: &ReadFolder, units: &[Unit], parts: &HashMap<PathBuf, (usize, usize)>) -> Numbering {
+    fn of(f: &ReadFolder, units: &[Unit], parts: &HashMap<PathBuf, (usize, usize)>, known: &HashMap<String, Known>) -> Numbering {
         let mut out = Numbering::default();
         let read: Vec<(BookName, Vec<BookName>)> = units.iter().map(|u| (names::parse(&stem(&u.path), true), folders_of(u))).collect();
         let mut bare: HashMap<&Path, HashSet<u64>> = HashMap::new();
@@ -267,18 +273,35 @@ impl Numbering {
             bare.entry(u.path.parent().unwrap_or(&f.path)).or_default().extend(name.volume.map(f64::to_bits));
         }
         out.chapters = bare.into_iter().filter(|(_, n)| n.len() > 1).map(|(d, _)| d.to_path_buf()).collect();
-        let mut volumes: HashMap<((String, String), u64), Option<f64>> = HashMap::new();
+        out.kept = Numbering::kept(f, units, &read, known);
+        let hundredths = |n: f64| (n * 100.0).round() as i64;
+        let mut chapters: HashMap<(String, String), BTreeMap<i64, BTreeSet<i64>>> = HashMap::new();
         for (u, (name, folders)) in units.iter().zip(read) {
             let name = if is_series(parts, u.path.parent().unwrap_or(&f.path)) { name.leading_number() } else { name };
             let key = Numbering::key(&name, &folders);
             let (name, volume) = out.apply(u, name, &folders);
+            let Some(v) = volume else { continue };
+            out.volumes.insert(u.path.to_string_lossy().into_owned(), v);
             if let Some(c) = name.chapter {
-                if *volumes.entry((key.clone(), c.to_bits())).or_insert(volume) != volume {
-                    out.restarts.insert(key);
-                }
+                chapters.entry(key).or_default().entry(hundredths(v)).or_default().insert(hundredths(c));
             }
         }
+        out.restarts = chapters.into_iter().filter(|(_, v)| restart(v)).map(|(key, _)| key).collect();
         out
+    }
+    /// One volume only: with several, their files were mixed up, and new ones shouldn't be.
+    fn kept(f: &ReadFolder, units: &[Unit], read: &[(BookName, Vec<BookName>)], known: &HashMap<String, Known>) -> HashSet<PathBuf> {
+        type Dirs = HashMap<PathBuf, bool>;
+        let mut works: HashMap<(String, String), (HashSet<u64>, Dirs)> = HashMap::new();
+        for (u, (name, folders)) in units.iter().zip(read).filter(|(_, (n, _))| n.bare) {
+            let filed = known.get(&*u.path.to_string_lossy()).and_then(|k| k.volume);
+            if let (Some(n), Some(v)) = (filed, folders.iter().find_map(|b| b.volume)) {
+                let w = works.entry(Numbering::key(name, folders)).or_default();
+                w.0.insert(v.to_bits());
+                *w.1.entry(u.path.parent().unwrap_or(&f.path).to_path_buf()).or_default() |= Some(n) == name.volume && n != v;
+            }
+        }
+        works.into_values().filter(|(volumes, _)| volumes.len() == 1).flat_map(|(_, dirs)| dirs).filter(|(_, as_volumes)| *as_volumes).map(|(d, _)| d).collect()
     }
     fn key(name: &BookName, folders: &[BookName]) -> (String, String) {
         (folders.iter().find(|b| !b.says_nothing()).map(|b| title_key(&b.title)).unwrap_or_default(), title_key(&name.title))
@@ -289,11 +312,12 @@ impl Numbering {
         let own = folders.iter().position(|b| !b.says_nothing()).map_or(folders.len(), |i| i + 1);
         let at = folders[..own].iter().position(|b| b.volume.is_some());
         let folder = at.and_then(|i| folders[i].volume);
+        let dir = u.path.parent();
         // "JOJO 第三部/01.cbz" is a volume of that part, not a chapter.
-        if name.bare && at.is_some_and(|i| !names::is_arc(&u.dirs[u.dirs.len() - 1 - i])) {
+        if name.bare && !dir.is_some_and(|d| self.kept.contains(d)) && at.is_some_and(|i| !names::is_arc(&u.dirs[u.dirs.len() - 1 - i])) {
             // A single "01" in "第二卷" is all of that volume.
             let whole = name.volume == folder || name.volume == Some(1.0);
-            if !whole || u.path.parent().is_some_and(|d| self.chapters.contains(d)) {
+            if !whole || dir.is_some_and(|d| self.chapters.contains(d)) {
                 name.chapter = name.volume.take();
             } else {
                 name.volume = folder;
@@ -302,6 +326,17 @@ impl Numbering {
         let volume = name.volume.or(folder);
         (name, volume)
     }
+}
+
+/// Whether chapters start again in some volume. `volumes`: the chapters of each. One chapter in two volumes that
+/// otherwise go on from each other is only labelled in two ways.
+fn restart(volumes: &BTreeMap<i64, BTreeSet<i64>>) -> bool {
+    volumes.iter().any(|(v, a)| {
+        volumes.range(v + 1..).any(|(_, b)| {
+            let goes_on = a.first() < b.first() && a.last() == b.first();
+            !goes_on && !a.is_disjoint(b)
+        })
+    })
 }
 
 /// Names of the folders a book is in, nearest first.
@@ -444,10 +479,10 @@ fn file_book(store: &Store, f: &ReadFolder, u: &Unit, inside: Inside, series: bo
     let own_list = volume.filter(|_| restarts && name.chapter.is_some());
     if let (Some(v), Some(_), None) = (name.volume, name.chapter, own_list) {
         if name.part.is_empty() {
-            name.part = format!("第 {} 卷", crate::library::fmt_num(v));
+            name.part = volume_title(v);
         }
     }
-    let season = season(store, work.id, season_kind, own_list)?;
+    let season = season(store, work.id, season_kind, own_list, numbering)?;
     let lang = lang.unwrap_or("");
     let episode = match find_volume(store, season, number, &name.part, lang)? {
         Some(e) => e,
@@ -478,21 +513,80 @@ fn find_work(store: &Store, kind: &str, title: &str) -> Result<Option<i64>> {
     Ok(store.conn.query_row("SELECT k.work_id FROM work_keys k JOIN works w ON w.id=k.work_id WHERE k.key=?1 AND w.kind=?2 ORDER BY w.id LIMIT 1", params![title_key(title), kind], |r| r.get(0)).optional()?)
 }
 
+fn volume_title(v: f64) -> String {
+    format!("第 {} 卷", crate::library::fmt_num(v))
+}
+fn volume_order(v: f64) -> i64 {
+    2 + v as i64
+}
+/// Chapters that name no volume, beside lists of single volumes: usually the newest.
+const LAST: i64 = 100_000;
+
 /// `volume`: the list of that volume's own chapters.
-fn season(store: &Store, work: i64, kind: &str, volume: Option<f64>) -> Result<i64> {
-    let title = volume.map(|v| format!("第 {} 卷", crate::library::fmt_num(v))).unwrap_or_default();
-    let found = "SELECT id FROM seasons WHERE work_id=?1 AND kind=?2 AND (title=?3 OR ?3='' AND title NOT LIKE '第 % 卷') ORDER BY id LIMIT 1";
-    if let Some(id) = store.conn.query_row(found, params![work, kind, title], |r| r.get(0)).optional()? {
+fn season(store: &Store, work: i64, kind: &str, volume: Option<f64>, numbering: &Numbering) -> Result<i64> {
+    if let Some(id) = find_season(store, work, kind, volume)? {
         return Ok(id);
     }
-    let s = store.add_season(work, None, &title, kind)?;
-    let order = match kind {
-        "volume" => 0,
-        "book" => 1,
-        _ => 2 + volume.unwrap_or(0.0) as i64,
+    if volume.is_some() {
+        split_by_volume(store, work, kind, numbering)?;
+        if let Some(id) = find_season(store, work, kind, volume)? {
+            return Ok(id);
+        }
+    }
+    add_season(store, work, kind, volume)
+}
+
+fn find_season(store: &Store, work: i64, kind: &str, volume: Option<f64>) -> Result<Option<i64>> {
+    let found = "SELECT id FROM seasons WHERE work_id=?1 AND kind=?2 AND (title=?3 OR ?3='' AND title NOT LIKE '第 % 卷') ORDER BY id LIMIT 1";
+    Ok(store.conn.query_row(found, params![work, kind, volume.map(volume_title).unwrap_or_default()], |r| r.get(0)).optional()?)
+}
+
+fn add_season(store: &Store, work: i64, kind: &str, volume: Option<f64>) -> Result<i64> {
+    let volumes: bool = store.conn.query_row("SELECT EXISTS (SELECT 1 FROM seasons WHERE work_id=?1 AND kind=?2 AND title LIKE '第 % 卷')", params![work, kind], |r| r.get(0))?;
+    let order = match (kind, volume) {
+        ("volume", _) => 0,
+        ("book", _) => 1,
+        (_, Some(v)) => volume_order(v),
+        _ => if volumes { LAST } else { 2 },
     };
+    let s = store.add_season(work, None, &volume.map(volume_title).unwrap_or_default(), kind)?;
     store.conn.execute("UPDATE seasons SET sort_order=?2 WHERE id=?1", params![s.id, order])?;
     Ok(s.id)
+}
+
+/// The first time chapters turn out to start again in every volume: those filed so far, all in the untitled list,
+/// go to the lists of their volumes, so later files and translations find them. An episode that already holds
+/// files of several volumes stays where it is.
+fn split_by_volume(store: &Store, work: i64, kind: &str, numbering: &Numbering) -> Result<()> {
+    let list: Option<i64> = store.conn.query_row("SELECT id FROM seasons WHERE work_id=?1 AND kind=?2 AND title='' ORDER BY id LIMIT 1", params![work, kind], |r| r.get(0)).optional()?;
+    let Some(list) = list else { return Ok(()) };
+    let (mut single, mut loose, mut mixed) = (vec![], false, false);
+    for e in store.episode_views(list)? {
+        let mut of: Vec<f64> = e.media.iter().filter_map(|m| numbering.volumes.get(&m.uri).copied()).collect();
+        of.sort_by(f64::total_cmp);
+        of.dedup();
+        match of[..] {
+            [] => loose = true,
+            [v] => single.push((e.episode, v)),
+            _ => mixed = true,
+        }
+    }
+    // Nothing would be left: the list becomes that of its first volume.
+    if let Some(first) = single.iter().map(|(_, v)| *v).min_by(f64::total_cmp).filter(|v| !loose && !mixed && !matches!(find_season(store, work, kind, Some(*v)), Ok(Some(_)))) {
+        store.conn.execute("UPDATE seasons SET title=?2, sort_order=?3 WHERE id=?1", params![list, volume_title(first), volume_order(first)])?;
+    } else if loose && !mixed {
+        store.conn.execute("UPDATE seasons SET sort_order=?2 WHERE id=?1", params![list, LAST])?;
+    }
+    for (e, v) in single {
+        let to = match find_season(store, work, kind, Some(v))? {
+            Some(id) => id,
+            None => add_season(store, work, kind, Some(v))?,
+        };
+        if to != list && store.find_episode(to, e.number, &e.kind)?.is_none() {
+            store.conn.execute("UPDATE episodes SET season_id=?2 WHERE id=?1", [e.id, to])?;
+        }
+    }
+    Ok(())
 }
 
 fn find_volume(store: &Store, season: i64, number: Option<f64>, part: &str, lang: &str) -> Result<Option<i64>> {

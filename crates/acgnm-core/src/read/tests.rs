@@ -261,6 +261,88 @@ fn chapters_that_start_again_in_every_volume() {
     assert_eq!(s.play_context(media("第一卷%第三章")).unwrap().next_media_id, Some(media("第二卷%第一章")));
 }
 
+/// "list: chapter×files …" for every list of a work.
+fn lists(s: &Store, title: &str) -> Vec<String> {
+    let id = s.conn.query_row("SELECT id FROM works WHERE title=?1", [title], |r| r.get(0)).unwrap();
+    let views = s.season_views(id).unwrap();
+    views.iter().map(|v| format!("{} {}:{}", v.season.kind, v.season.title, v.episodes.iter().map(|e| format!(" {}×{}", crate::library::fmt_num(e.episode.number.unwrap_or(0.0)), e.media.len())).collect::<String>())).collect()
+}
+
+/// A folder of novels to scan step by step.
+fn novels() -> (tempfile::TempDir, Store, impl Fn(&Store, &[&str])) {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path().join("小說");
+    let scan = move |s: &Store, files: &[&str]| {
+        files.iter().for_each(|f| put(&r.join(format!("{f}.txt")), "國境的長長的隧道一穿過，就到了雪國。\n夜空下是白茫茫的一片。".as_bytes()));
+        let rep = scan_reading(s, &[folder(&r, "novel")], &Default::default()).unwrap();
+        assert_eq!((rep.errors.len(), rep.added), (0, files.len()));
+    };
+    (t, store(), scan)
+}
+
+#[test]
+fn one_list_unless_chapters_start_again() {
+    let (_t, s, scan) = novels();
+    // Only one of the versions has folders for the volumes, or names the volume.
+    scan(&s, &["甲/日文/第一卷/第一章", "甲/中文/第一章", "乙/第01話", "乙/第1卷/第01話"]);
+    assert_eq!((lists(&s, "甲"), lists(&s, "乙")), (vec!["chapter : 1×2".to_string()], vec!["chapter : 1×2".to_string()]));
+    scan(&s, &["丙/Vol.01 Ch.001", "丙/Vol.01 Ch.002", "丙/Vol.02 Ch.003", "丙/Ch.003", "丙/Ch.004"]);
+    assert_eq!(lists(&s, "丙"), ["chapter : 1×1 2×1 3×2 4×1"]);
+    // Two groups disagree on where volume 2 begins.
+    scan(&s, &["丁/Vol.01 Ch.001", "丁/Vol.01 Ch.002", "丁/Vol.02 Ch.002", "丁/Vol.02 Ch.003"]);
+    assert_eq!(lists(&s, "丁"), ["chapter : 1×1 2×2 3×1"]);
+    // Volumes of a range or of a run.
+    scan(&s, &["戊/第一卷～第三卷/01", "戊/第一卷～第三卷/02", "己 第01巻-第02巻/01", "己 第01巻-第02巻/02", "Batman v2 (2011)/Batman 001", "Batman v2 (2011)/Batman 002"]);
+    for w in ["戊", "己", "Batman"] {
+        assert_eq!(lists(&s, w), ["volume : 1×1 2×1"], "{w}");
+    }
+    // A run's volumes still tell its chapters apart.
+    scan(&s, &["庚/v01/第1章", "庚/v02/第1章"]);
+    assert_eq!(lists(&s, "庚"), ["chapter 第 1 卷: 1×1", "chapter 第 2 卷: 1×1"]);
+}
+
+#[test]
+fn filed_chapters_follow_their_volume() {
+    let (_t, s, scan) = novels();
+    scan(&s, &["甲/第一卷/第一章", "甲/第一卷/第二章"]);
+    let m: i64 = s.conn.query_row("SELECT id FROM media WHERE uri LIKE '%第一章.txt'", [], |r| r.get(0)).unwrap();
+    s.save_reading(m, 1.0, 40.0, false).unwrap();
+    scan(&s, &["甲/第二卷/第一章", "甲/第一卷/第三章", "甲/中文/第一卷/第一章"]);
+    assert_eq!(lists(&s, "甲"), ["chapter 第 1 卷: 1×2 2×1 3×1", "chapter 第 2 卷: 1×1"]);
+    assert_eq!(s.play_context(m).unwrap().resume_at, 1.0);
+    // Several volumes in the list so far.
+    scan(&s, &["乙/第一卷/第一章", "乙/第二卷/第二章"]);
+    assert_eq!(lists(&s, "乙"), ["chapter : 1×1 2×1"]);
+    scan(&s, &["乙/第二卷/第一章", "乙/第一卷/第三章"]);
+    assert_eq!(lists(&s, "乙"), ["chapter 第 1 卷: 1×1 3×1", "chapter 第 2 卷: 1×1 2×1"]);
+    // Chapters without a volume, usually the newest, come last, whichever were there first.
+    scan(&s, &["丙/Vol.01 Ch.001", "丙/Ch.009"]);
+    scan(&s, &["丙/Vol.02 Ch.001"]);
+    assert_eq!(lists(&s, "丙"), ["chapter 第 1 卷: 1×1", "chapter 第 2 卷: 1×1", "chapter : 9×1"]);
+    scan(&s, &["丁/Vol.01 Ch.001", "丁/Vol.02 Ch.001"]);
+    scan(&s, &["丁/Ch.009"]);
+    assert_eq!(lists(&s, "丁"), ["chapter 第 1 卷: 1×1", "chapter 第 2 卷: 1×1", "chapter : 9×1"]);
+}
+
+/// Older versions filed "第一卷/01.txt" as volume 1, and chapters of all volumes in one list.
+#[test]
+fn libraries_from_before_volumes_had_chapters() {
+    let (_t, s, scan) = novels();
+    let as_volumes = || s.conn.execute("UPDATE seasons SET kind='volume' WHERE kind='chapter'", []).unwrap();
+    scan(&s, &["甲/第一卷/01", "甲/第一卷/02"]);
+    as_volumes();
+    scan(&s, &["甲/第一卷/03"]);
+    assert_eq!(lists(&s, "甲"), ["volume : 1×1 2×1 3×1"]);
+    // An episode that holds files of two volumes stays as it is; what is new isn't mixed up again.
+    scan(&s, &["乙/第一卷/第一章"]);
+    let (ep, uri): (i64, String) = s.conn.query_row("SELECT episode_id, uri FROM media WHERE uri LIKE '%乙%'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    let other = PathBuf::from(uri.replace("第一卷", "第二卷"));
+    put(&other, "第一章".as_bytes());
+    s.attach_media(s.reading_media(&other, "text").unwrap().id, Some(ep)).unwrap();
+    scan(&s, &["乙/第一卷/第二章", "乙/第二卷/第二章"]);
+    assert_eq!(lists(&s, "乙"), ["chapter : 1×2", "chapter 第 1 卷: 2×1", "chapter 第 2 卷: 2×1"]);
+}
+
 #[test]
 fn an_offline_folder_says_nothing_about_its_files() {
     let t = tempfile::tempdir().unwrap();
