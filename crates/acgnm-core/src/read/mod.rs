@@ -76,6 +76,8 @@ pub struct Shelf {
 }
 
 const THUMBS_AT_ONCE: usize = 3;
+/// Books kept in memory, and archives kept unpacked.
+const OPEN_BOOKS: usize = 6;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -94,6 +96,9 @@ impl Shelf {
         let mut b = lock(&self.books);
         let i = b.iter().position(|x| x.0 == key)?;
         let x = b.remove(i);
+        if matches!(&*x.1, Book::Pages(p) if !p.still_there()) {
+            return None;
+        }
         let book = x.1.clone();
         b.push(x);
         Some(book)
@@ -122,7 +127,7 @@ impl Shelf {
         });
         let mut b = lock(&self.books);
         b.push((key, book.clone()));
-        if b.len() > 6 {
+        if b.len() > OPEN_BOOKS {
             b.remove(0);
         }
         Ok(book)
@@ -235,15 +240,17 @@ impl Shelf {
         rows
     }
 
-    /// One chapter. With a second version, as rows of matching paragraphs.
+    /// One chapter. With a second version, as rows of matching paragraphs. If that one can't be opened, the
+    /// chapter alone, and why in `pairError`.
     pub fn chapter(&self, m: &Media, n: usize, pair: Option<(&Media, &str)>, split: bool) -> Result<Value> {
         let book = self.text(m)?;
         let Book::Text(t) = &*book else { bail!("這不是小說") };
         let c = t.chapters.get(n).ok_or_else(|| anyhow!("沒有這一章"))?;
         let range = c.start..c.start + c.len;
         let side = |t: &TextBook, r: std::ops::Range<usize>| -> Vec<Value> { r.map(|i| json!([i, t.blocks[i].json()])).collect() };
-        if let Some((pm, pins)) = pair {
-            let other = self.text(pm)?;
+        let mut pair_error = None;
+        let pair = pair.and_then(|(pm, pins)| self.text(pm).map_err(|e| pair_error = Some(e.to_string())).ok().map(|o| (pm, pins, o)));
+        if let Some((pm, pins, other)) = pair {
             let Book::Text(o) = &*other else { bail!("這不是小說") };
             let rows = self.rows(m, t, pm, o, pins);
             // Rows that start in this chapter; translated lines without a partner go with what precedes them.
@@ -268,7 +275,11 @@ impl Shelf {
                 .collect();
             return Ok(json!({ "start": c.start, "len": c.len, "rows": rows }));
         }
-        Ok(json!({ "start": c.start, "len": c.len, "blocks": side(t, range) }))
+        let mut out = json!({ "start": c.start, "len": c.len, "blocks": side(t, range) });
+        if let Some(e) = pair_error {
+            out["pairError"] = json!(e);
+        }
+        Ok(out)
     }
 
     /// Bytes used by thumbnails and unpacked archives.
@@ -379,14 +390,23 @@ impl Store {
     /// Pins between two versions, as (paragraph of `main`, paragraph of `pair`). They are stored once, on
     /// either of the two, and turned round when read from the other side.
     fn pins_between(&self, main: &Media, pair: &Media) -> Result<String> {
-        let (mut p, q) = (self.pins(pair.id)?, self.pins(main.id)?);
-        if p.with != main.uid {
-            if q.with != pair.uid || q.pins.is_empty() {
-                return Ok(String::new());
-            }
-            p = Pins { with: String::new(), pins: q.pins.iter().map(|&(a, b)| (b, a)).collect() };
+        let mut pins = self.pins(pair.id)?.of(&main.uid).to_vec();
+        if pins.is_empty() {
+            pins = self.pins(main.id)?.of(&pair.uid).iter().map(|&(a, b)| (b, a)).collect();
         }
-        Ok(serde_json::to_string(&p)?)
+        if pins.is_empty() {
+            return Ok(String::new());
+        }
+        Ok(serde_json::to_string(&Pins { pins, ..Default::default() })?)
+    }
+
+    /// Replace the pins that `on` keeps for the version `with`; those for other versions stay.
+    fn put_pins(&self, on: i64, with: &str, pins: Vec<(usize, usize)>) -> Result<()> {
+        let mut p = self.pins(on)?;
+        p.put(with, pins);
+        let text = if p.pins.is_empty() { String::new() } else { serde_json::to_string(&p)? };
+        self.conn.execute("UPDATE media SET align=?2 WHERE id=?1", params![on, text])?;
+        Ok(())
     }
 
     fn reading_extra(&self, c: &PlayContext) -> Result<Extra> {
@@ -458,19 +478,18 @@ impl Store {
             bail!("兩個檔案不是同一卷");
         }
         let (own, other) = (self.pins(t.id)?, self.pins(m.id)?);
-        let (on, with, mut p, a, b) = if other.with == t.uid && !other.pins.is_empty() { (m.id, t.uid, other, b, a) } else { (t.id, m.uid, own, a, b) };
-        if p.with != with {
-            p = Pins { with, pins: vec![] };
-        }
+        let turned = !other.of(&t.uid).is_empty();
+        let (on, with, old, a, b) = if turned { (m.id, &t.uid, other.of(&t.uid), b, a) } else { (t.id, &m.uid, own.of(&m.uid), a, b) };
+        let mut p = Pins { pins: old.to_vec(), ..Default::default() };
         p.add(a, b);
-        self.conn.execute("UPDATE media SET align=?2 WHERE id=?1", params![on, serde_json::to_string(&p)?])?;
-        Ok(())
+        self.put_pins(on, with, p.pins)
     }
 
     /// Forget the hand-made pairs between two versions.
     pub fn clear_pins(&self, main: i64, translation: i64) -> Result<()> {
-        self.conn.execute("UPDATE media SET align='' WHERE id IN (?1, ?2)", [main, translation])?;
-        Ok(())
+        let (m, t) = (self.get_media(main)?, self.get_media(translation)?);
+        self.put_pins(m.id, &t.uid, vec![])?;
+        self.put_pins(t.id, &m.uid, vec![])
     }
 
     /// Put a file (or folder) into the library as a reading format, or find it there.

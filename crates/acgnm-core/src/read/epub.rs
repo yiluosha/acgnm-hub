@@ -1,6 +1,6 @@
 //! EPUB 2 and 3: reading order, contents, metadata and text. DRM-protected books are recognised and refused.
 
-use super::pages::{open_zip, read_capped};
+use super::pages::{needs_password, open_zip, read_capped};
 use super::text::{chapters_from, heading_starts, Block, TextBook};
 use super::{html, names};
 use anyhow::{anyhow, bail, Result};
@@ -101,6 +101,9 @@ struct Package {
 }
 
 fn package(z: &mut Zip) -> Result<Package> {
+    if z.by_name("META-INF/container.xml").is_err_and(|e| needs_password(&e)) {
+        bail!("這本 epub 加了密碼，打不開");
+    }
     let container = text_of(z, "META-INF/container.xml").map_err(|_| anyhow!("這不是有效的 epub"))?;
     let path = all(&xml(&container)?, "rootfile").find_map(|n| n.attribute("full-path").map(String::from)).ok_or_else(|| anyhow!("這不是有效的 epub"))?;
     let opf = text_of(z, &path)?;

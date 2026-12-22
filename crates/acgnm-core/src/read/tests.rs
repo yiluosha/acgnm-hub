@@ -183,6 +183,15 @@ fn novel_versions_share_a_volume() {
     s.clear_pins(b, a).unwrap();
     assert!(s.pins(b).unwrap().pins.is_empty());
 
+    // A translation that is gone (or has DRM…) leaves the original.
+    let zh = &v1.media[1].uri;
+    std::fs::rename(zh, format!("{zh}.away")).unwrap();
+    let c = call("read.chapter", json!({ "mediaId": a, "chapter": 0, "pairId": b })).unwrap();
+    assert_eq!(c["blocks"].as_array().unwrap().len(), 5);
+    assert!(c["pairError"].as_str().unwrap().contains("找不到檔案"), "{c}");
+    assert!(call("read.chapter", json!({ "mediaId": b, "chapter": 0, "pairId": a })).is_err(), "the original itself");
+    std::fs::rename(format!("{zh}.away"), zh).unwrap();
+
     assert_eq!(call("read.search", json!({ "mediaId": b, "q": "魔女" })).unwrap().as_array().unwrap().len(), 2);
     assert!(shelf.thumb(&v1.media[0], 0).unwrap().0.starts_with(&[0xff, 0xd8]));
     let txt: i64 = s.conn.query_row("SELECT m.id FROM media m WHERE uri LIKE '%.txt'", [], |r| r.get(0)).unwrap();
@@ -410,13 +419,160 @@ fn hostile_archives() {
     assert!(t0.elapsed().as_secs() < 5);
 }
 
+/// Mark every entry of a zip as encrypted, in both places a zip says so.
+fn lock_zip(path: &Path) {
+    let mut b = std::fs::read(path).unwrap();
+    for i in 0..b.len() - 4 {
+        match &b[i..i + 4] {
+            b"PK\x03\x04" => b[i + 6] |= 1,
+            b"PK\x01\x02" => b[i + 8] |= 1,
+            _ => {}
+        }
+    }
+    std::fs::write(path, b).unwrap();
+}
+
+#[test]
+fn locked_zips_say_so() {
+    let t = tempfile::tempdir().unwrap();
+    let (p, cache) = (t.path().join("a.cbz"), t.path().join("cache"));
+    zip_of(&p, &[("1.png", picture(5, 5)), ("2.png", picture(5, 5))]);
+    let plain = std::fs::read(&p).unwrap();
+    lock_zip(&p);
+    let e = Pages::open(&p, &cache).unwrap_err().to_string();
+    assert!(e.contains("密碼"), "{e}");
+    // Packed in a way that can't be read here (LZMA).
+    let mut b = plain;
+    for i in 0..b.len() - 4 {
+        match &b[i..i + 4] {
+            b"PK\x03\x04" => b[i + 8] = 14,
+            b"PK\x01\x02" => b[i + 10] = 14,
+            _ => {}
+        }
+    }
+    std::fs::write(&p, b).unwrap();
+    let e = Pages::open(&p, &cache).unwrap_err().to_string();
+    assert!(e.contains("壓縮方式"), "{e}");
+    let p = t.path().join("a.epub");
+    epub_of(&p, "x", "ja", &[("一", JA)]);
+    lock_zip(&p);
+    let e = TextBook::open(&p).err().unwrap().to_string();
+    assert!(e.contains("密碼"), "{e}");
+}
+
+#[test]
+fn avif_pages_have_a_size() {
+    let mut b = b"\0\0\0\x1cftypavif\0\0\0\0avifmif1miaf\0\0\0\0meta".to_vec();
+    for (w, h) in [(512u32, 512u32), (2000, 1400)] {
+        b.extend(b"\0\0\0\x14ispe\0\0\0\0");
+        b.extend(w.to_be_bytes().into_iter().chain(h.to_be_bytes()));
+    }
+    let size = |b: &[u8]| pages::dimensions(std::io::Cursor::new(b));
+    assert_eq!(size(&b), Some((2000, 1400)));
+    b.extend(b"\0\0\0\x09irot\x01");
+    assert_eq!(size(&b), Some((1400, 2000)));
+    assert_eq!(size(b"\0\0\0\x1cftypavif"), None);
+    assert_eq!(size(b"ispe"), None);
+}
+
+/// Hand-made pairs with one version survive pairs with another.
+#[test]
+fn pins_for_three_versions() {
+    let t = tempfile::tempdir().unwrap();
+    let s = store();
+    let w = s.create_work("novel", "x").unwrap();
+    let ep = |id: i64| s.conn.execute("UPDATE media SET episode_id=(SELECT id FROM episodes LIMIT 1) WHERE id=?1", [id]).unwrap();
+    s.conn.execute("INSERT INTO seasons (work_id, number) VALUES (?1, 1)", [w.id]).unwrap();
+    s.conn.execute("INSERT INTO episodes (season_id, number, created_at) VALUES ((SELECT id FROM seasons), 1, 1)", []).unwrap();
+    let [ja, hant, hans] = ["ja.txt", "hant.txt", "hans.txt"].map(|n| {
+        let id = s.reading_media(&t.path().join(n), "text").unwrap().id;
+        ep(id);
+        id
+    });
+    let between = |a: i64, b: i64| -> Vec<(usize, usize)> {
+        let p = s.pins_between(&s.get_media(a).unwrap(), &s.get_media(b).unwrap()).unwrap();
+        serde_json::from_str::<Pins>(&p).unwrap_or_default().pins
+    };
+    s.add_pin(hant, ja, 1, 2).unwrap();
+    // As written by earlier versions of the app.
+    let old: String = s.conn.query_row("SELECT align FROM media WHERE id=?1", [ja], |r| r.get(0)).unwrap();
+    assert_eq!(old, format!(r#"{{"with":"{}","pins":[[1,2]]}}"#, s.get_media(hant).unwrap().uid));
+    s.add_pin(hans, ja, 5, 6).unwrap();
+    s.add_pin(hans, hant, 7, 8).unwrap();
+    s.add_pin(ja, hant, 4, 3).unwrap();
+    assert_eq!((between(hant, ja), between(ja, hant)), (vec![(1, 2), (3, 4)], vec![(2, 1), (4, 3)]));
+    assert_eq!((between(hans, ja), between(hant, hans)), (vec![(5, 6)], vec![(8, 7)]));
+    s.clear_pins(ja, hant).unwrap();
+    assert!(between(hant, ja).is_empty());
+    assert_eq!((between(ja, hans), between(hans, hant)), (vec![(6, 5)], vec![(7, 8)]));
+    s.clear_pins(hans, ja).unwrap();
+    assert_eq!(s.pins(ja).unwrap(), Pins::default());
+}
+
+fn tar() -> Option<&'static str> {
+    let tar = if cfg!(windows) { r"C:\Windows\System32\tar.exe" } else { "bsdtar" };
+    std::process::Command::new(tar).arg("--version").output().is_ok_and(|o| o.status.success()).then_some(tar)
+}
+
+/// The unpacked copy of an open book may be thrown away for others, or by hand; the book still opens.
+#[test]
+fn unpacked_books_stay_readable() {
+    let Some(tar) = tar() else { return };
+    let t = tempfile::tempdir().unwrap();
+    let s = store();
+    put(&t.path().join("1.png"), &picture(6, 9));
+    put(&t.path().join("2.png"), &picture(6, 9));
+    let books: Vec<Media> = (0..OPEN_BOOKS + 1)
+        .map(|i| {
+            let p = t.path().join(format!("{i}.cbt"));
+            assert!(std::process::Command::new(tar).arg("-cf").arg(&p).arg("-C").arg(t.path()).args(["1.png", "2.png"]).status().unwrap().success());
+            s.reading_media(&p, "pages").unwrap()
+        })
+        .collect();
+    let shelf = Shelf::new(t.path().join("cache"));
+    for m in &books[..OPEN_BOOKS] {
+        shelf.picture(m, 0).unwrap();
+    }
+    shelf.picture(&books[0], 1).expect("the first of six");
+    // It was read again just now, so another one goes.
+    shelf.picture(&books[OPEN_BOOKS], 0).unwrap();
+    let copies = || std::fs::read_dir(t.path().join("cache/unpacked")).unwrap().count();
+    assert_eq!(copies(), OPEN_BOOKS);
+    assert!(lock(&shelf.books).iter().all(|b| matches!(&*b.1, Book::Pages(p) if p.still_there())));
+    for m in &books {
+        shelf.picture(m, 1).unwrap();
+    }
+    std::fs::remove_dir_all(t.path().join("cache")).unwrap();
+    shelf.picture(&books[OPEN_BOOKS], 1).expect("unpacked again");
+}
+
+#[test]
+fn locked_7z_and_rar_say_so() {
+    if tar().is_none() {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let bytes = |hex: &str| -> Vec<u8> { (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap()).collect() };
+    // One picture, packed with AES; then the same with its name hidden too.
+    let content = "377abcaf271c0004f273539e100000000000000036000000000000002ad7f17f5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a0104060001091000070b0100012406f107010213000c10000800000501110d0031002e0070006e006700000015060100200000000000";
+    let header = "377abcaf271c0004be7b894c100000000000000018000000000000000b2d928a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a17060001091000070b0100012406f107010213000c100000";
+    put(&t.path().join("a.cb7"), &bytes(content));
+    put(&t.path().join("b.7z"), &bytes(header));
+    // Many a cbr is a zip in truth.
+    zip_of(&t.path().join("c.cbr"), &[("1.png", picture(5, 5))]);
+    lock_zip(&t.path().join("c.cbr"));
+    for n in ["a.cb7", "b.7z", "c.cbr"] {
+        let e = Pages::open(&t.path().join(n), &cache).unwrap_err().to_string();
+        assert!(e.contains("加了密碼"), "{n}: {e}");
+    }
+    assert_eq!(std::fs::read_dir(cache.join("unpacked")).unwrap().count(), 0, "nothing left behind");
+}
+
 /// rar/7z/tar go through the system's bsdtar; skipped where it isn't installed.
 #[test]
 fn unpacks_with_tar() {
-    let tar = if cfg!(windows) { r"C:\Windows\System32\tar.exe" } else { "bsdtar" };
-    if !std::process::Command::new(tar).arg("--version").output().is_ok_and(|o| o.status.success()) {
-        return;
-    }
+    let Some(tar) = tar() else { return };
     let t = tempfile::tempdir().unwrap();
     let src = t.path().join("src");
     put(&src.join("ch1/2.png"), &picture(6, 9));

@@ -247,6 +247,9 @@ pub fn decode(b: &[u8]) -> String {
     if let Ok(s) = std::str::from_utf8(b) {
         return s.to_string();
     }
+    if damaged_utf8(b) {
+        return String::from_utf8_lossy(b).into_owned();
+    }
     // UTF-16 without a mark: every other byte of the line breaks is zero.
     let zeros = |odd: usize| b.iter().take(4096).skip(odd).step_by(2).filter(|x| **x == 0).count();
     let half = b.len().min(4096) / 2;
@@ -257,9 +260,22 @@ pub fn decode(b: &[u8]) -> String {
         return encoding_rs::UTF_16BE.decode_without_bom_handling(b).0.into_owned();
     }
     let mut det = chardetng::EncodingDetector::new();
-    det.feed(&b[..b.len().min(1 << 20)], b.len() <= 1 << 20);
+    // Never "that was all": a file cut inside a character would then count as broken in its real encoding.
+    det.feed(&b[..b.len().min(1 << 20)], false);
     let guess = det.guess(None, false);
     guess.decode_without_bom_handling(b).0.into_owned()
+}
+
+/// UTF-8 with a few bad bytes, or cut off inside a character. Text in another encoding almost never forms valid
+/// UTF-8 characters, let alone several for every mistake.
+fn damaged_utf8(b: &[u8]) -> bool {
+    let (mut good, mut bad, mut at_end) = (0, 0, 0);
+    for c in b.utf8_chunks() {
+        good += c.valid().chars().filter(|c| !c.is_ascii()).count();
+        at_end = !c.invalid().is_empty() as usize;
+        bad += at_end;
+    }
+    good > 0 && (bad - at_end) * 4 <= good
 }
 
 static HEAD: Lazy<Regex> = Lazy::new(|| {
@@ -276,6 +292,8 @@ static HEAD: Lazy<Regex> = Lazy::new(|| {
 /// Aozora Bunko: 漢字《かんじ》, with ｜ marking where the base starts when that isn't clear.
 static AOZORA_RUBY: Lazy<Regex> = Lazy::new(|| Regex::new(r"｜([^｜《》]{1,30})《([^《》]{1,40})》|([\p{Han}々〆ヶ]{1,20})《([\p{Hiragana}\p{Katakana}ー・]{1,40})》").unwrap());
 static AOZORA_NOTE: Lazy<Regex> = Lazy::new(|| Regex::new(r"［＃[^］]*］").unwrap());
+/// ［＃「一」は中見出し］, ［＃大見出し］…［＃大見出し終わり］, ［＃３字下げ、同行小見出し］. Other notes may quote the word.
+static AOZORA_HEAD: Lazy<Regex> = Lazy::new(|| Regex::new(r"［＃[^］]*[大中小]見出し(?:終わり)?］").unwrap());
 
 fn from_txt(s: &str) -> TextBook {
     let aozora = AOZORA_RUBY.find_iter(s).take(3).count() == 3 || s.contains("［＃");
@@ -283,7 +301,7 @@ fn from_txt(s: &str) -> TextBook {
     let mut starts = vec![];
     let mut blank = 0;
     for line in s.lines() {
-        let marked = aozora && line.contains("見出し");
+        let marked = aozora && AOZORA_HEAD.is_match(line);
         let line = if aozora { AOZORA_NOTE.replace_all(line, "") } else { line.into() };
         let t = line.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
         if t.is_empty() {
@@ -450,6 +468,40 @@ mod tests {
         assert_eq!(b.chapters[0].title, "一");
         // 《書名》 in Chinese is not furigana.
         assert_eq!(from_txt("他讀《紅樓夢》和《水滸傳》與《三國演義》。").blocks[0].text(), "他讀《紅樓夢》和《水滸傳》與《三國演義》。");
+    }
+
+    #[test]
+    fn aozora_headings_are_annotations() {
+        let t = "［＃大見出し］上［＃大見出し終わり］\n新聞の見出しを読んだ。\n「大見出し」［＃「大見出し」に傍点］と彼は言った。\n［＃３字下げ］その一［＃「その一」は同行中見出し］\n終わり。\n";
+        let b = from_txt(t);
+        assert_eq!(b.chapters.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["上", "その一"]);
+        assert_eq!(b.blocks.iter().filter(|b| b.kind == Kind::Para).count(), 3);
+    }
+
+    #[test]
+    fn damaged_files_keep_their_encoding() {
+        let zh = "第一章 出發\r\n這是一個測試，看看繁體中文的編碼能不能正確讀出來。他說：「沒問題。」";
+        let ja = "第一章\r\nこれはテストです。文字コードが正しく読めるかどうか確認します。";
+        let cn = "第一章 出发\r\n这是一个测试，看看简体中文的编码能不能正确读出来。他说：“没问题。”";
+        for t in [zh, ja, cn, "It’s “fine”, he said… twice é"] {
+            let b = t.as_bytes();
+            let last = t.chars().last().unwrap();
+            for cut in 1..last.len_utf8() {
+                assert_eq!(decode(&b[..b.len() - cut]), format!("{}\u{fffd}", &t[..t.len() - last.len_utf8()]));
+            }
+            let mut stray = b.to_vec();
+            stray.insert(t.find(' ').or(t.find('\r')).unwrap(), 0xff);
+            assert_eq!(decode(&stray).replace('\u{fffd}', ""), t);
+        }
+        // Others cut in the same way are still themselves.
+        let head = |t: &'static str| t.trim_end_matches(['。', '」', '”']);
+        for (enc, t) in [(encoding_rs::BIG5, zh), (encoding_rs::SHIFT_JIS, ja), (encoding_rs::EUC_JP, ja), (encoding_rs::GBK, cn)] {
+            let b = enc.encode(t).0;
+            let got = decode(&b[..b.len() - 1]);
+            assert!(got.starts_with(head(t)), "{}: {got}", enc.name());
+        }
+        let le: Vec<u8> = ja.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        assert!(decode(&le[..le.len() - 1]).starts_with(head(ja)));
     }
 
     #[test]

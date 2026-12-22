@@ -25,6 +25,7 @@ pub const MAX_PAGE: u64 = 128 << 20;
 /// Everything unpacked from one rar/7z.
 const MAX_UNPACKED: u64 = 6 << 30;
 const UNPACK_TIME: Duration = Duration::from_secs(300);
+const LOCKED: &str = "這個壓縮檔加了密碼，打不開。請先用解壓縮軟體解開，再打包成沒有密碼的 cbz 或 zip";
 
 pub fn ext(p: &Path) -> String {
     p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
@@ -58,12 +59,15 @@ enum Source {
 pub struct Pages {
     pub pages: Vec<Page>,
     source: Source,
+    /// Folder in the cache the files were unpacked to.
+    unpacked: Option<PathBuf>,
 }
 
 impl Pages {
     /// `path`: an archive, a folder of images, or one image (with its siblings if it belongs to a set).
     pub fn open(path: &Path, cache: &Path) -> Result<Self> {
         let e = ext(path);
+        let mut unpacked = None;
         let source = if path.is_dir() {
             Source::Files(images_in(path)?)
         } else if ZIP_EXTS.contains(&e.as_str()) {
@@ -79,22 +83,31 @@ impl Pages {
             list.sort_by(|a, b| natural_cmp(&a.0, &b.0));
             Source::Zip(path.to_path_buf(), list.into_iter().map(|x| x.1).collect())
         } else if TAR_EXTS.contains(&e.as_str()) {
-            Source::Files(walk_images(&unpack(path, cache)?)?)
+            let dir = unpack(path, cache)?;
+            let files = walk_images(&dir)?;
+            unpacked = Some(dir);
+            Source::Files(files)
         } else if is_image(&path.to_string_lossy()) {
             Source::Files(image_set(path))
         } else {
             bail!("不支援的格式：{}", if e.is_empty() { "沒有副檔名" } else { &e });
         };
-        let mut book = Pages { pages: vec![], source };
-        book.measure();
+        let mut book = Pages { pages: vec![], source, unpacked };
+        book.measure()?;
         if book.pages.is_empty() {
             bail!("裡面沒有找到圖片");
         }
         Ok(book)
     }
 
+    /// Whether the files are still there; false once an unpacked copy was thrown away. Asking counts as reading:
+    /// it makes the copy the last one to go.
+    pub fn still_there(&self) -> bool {
+        self.unpacked.as_ref().is_none_or(|d| touch(&d.join(".done")))
+    }
+
     /// Page sizes from the image headers, for laying out double pages and long strips before they load.
-    fn measure(&mut self) {
+    fn measure(&mut self) -> Result<()> {
         self.pages = match &self.source {
             Source::Files(f) => f
                 .iter()
@@ -103,10 +116,11 @@ impl Pages {
                     page(p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), dim)
                 })
                 .collect(),
-            Source::Zip(path, idx) => match open_zip(path) {
-                Ok(mut z) => idx
-                    .iter()
-                    .map(|&i| match z.by_index(i) {
+            Source::Zip(path, idx) => {
+                let mut z = open_zip(path)?;
+                let (mut pages, mut failed) = (vec![], vec![]);
+                for &i in idx {
+                    pages.push(match z.by_index(i) {
                         Ok(f) => {
                             let name = f.name().to_string();
                             let mut head = vec![];
@@ -114,12 +128,21 @@ impl Pages {
                             let _ = f.take(256 << 10).read_to_end(&mut head);
                             page(name, dimensions(std::io::Cursor::new(head)))
                         }
-                        Err(_) => Page::default(),
-                    })
-                    .collect(),
-                Err(_) => vec![],
-            },
+                        Err(e) if needs_password(&e) => bail!(LOCKED),
+                        Err(e) => {
+                            failed.push(e);
+                            Page::default()
+                        }
+                    });
+                }
+                match failed.pop() {
+                    Some(zip::result::ZipError::UnsupportedArchive(_)) if failed.len() + 1 == pages.len() => bail!("這個壓縮檔的壓縮方式不支援。可以先用一般的方式重新打包成 cbz 或 zip"),
+                    Some(e) if failed.len() + 1 == pages.len() => bail!("壓縮檔裡的圖片都讀不出來（可能損壞）：{e}"),
+                    _ => pages,
+                }
+            }
         };
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
@@ -168,9 +191,31 @@ pub fn open_zip(path: &Path) -> Result<zip::ZipArchive<BufReader<File>>> {
     Ok(z)
 }
 
+pub fn needs_password(e: &zip::result::ZipError) -> bool {
+    matches!(e, zip::result::ZipError::UnsupportedArchive(m) if *m == zip::result::ZipError::PASSWORD_REQUIRED)
+}
+
 /// Width and height from an image's header.
-pub fn dimensions<R: std::io::BufRead + std::io::Seek>(r: R) -> Option<(u32, u32)> {
-    image::ImageReader::new(r).with_guessed_format().ok()?.into_dimensions().ok()
+pub fn dimensions<R: std::io::BufRead + std::io::Seek>(mut r: R) -> Option<(u32, u32)> {
+    if let Ok(d) = image::ImageReader::new(&mut r).with_guessed_format().ok()?.into_dimensions() {
+        return Some(d);
+    }
+    r.rewind().ok()?;
+    let mut head = vec![];
+    r.take(64 << 10).read_to_end(&mut head).ok()?;
+    avif_size(&head)
+}
+
+/// The image library here can't read AVIF, but its size stands in plain "ispe" boxes: one for the picture, and
+/// perhaps smaller ones for its tiles or thumbnail.
+fn avif_size(head: &[u8]) -> Option<(u32, u32)> {
+    if head.get(4..8)? != b"ftyp" {
+        return None;
+    }
+    let num = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+    let size = head.windows(16).filter(|w| w.starts_with(b"ispe")).map(|w| (num(&w[8..]), num(&w[12..]))).max_by_key(|&(w, h)| w as u64 * h as u64)?;
+    let turned = head.windows(5).any(|w| w.starts_with(b"irot") && w[4] & 1 == 1);
+    Some(if turned { (size.1, size.0) } else { size })
 }
 
 /// Images directly in a folder.
@@ -238,8 +283,7 @@ fn unpack(path: &Path, cache: &Path) -> Result<PathBuf> {
     let root = cache.join("unpacked");
     let dir = root.join(format!("{:016x}", stamp(path)));
     let done = dir.join(".done");
-    if done.is_file() {
-        let _ = std::fs::write(&done, b""); // its age decides what is thrown away first
+    if touch(&done) {
         return Ok(dir);
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -256,9 +300,18 @@ fn unpack(path: &Path, cache: &Path) -> Result<PathBuf> {
         .current_dir(&dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| anyhow!("無法使用系統的 tar 解壓縮（{e}）。可以先把檔案轉成 cbz 或 zip"))?;
+    // Read to the end even when it is long, or tar would wait for room.
+    let messages = child.stderr.take().map(|mut e| {
+        std::thread::spawn(move || {
+            let mut b = vec![];
+            let _ = (&mut e).take(64 << 10).read_to_end(&mut b);
+            let _ = std::io::copy(&mut e, &mut std::io::sink());
+            String::from_utf8_lossy(&b).into_owned()
+        })
+    });
     let started = Instant::now();
     let mut next_size_check = Duration::from_millis(500);
     let status = loop {
@@ -279,20 +332,37 @@ fn unpack(path: &Path, cache: &Path) -> Result<PathBuf> {
         std::thread::sleep(Duration::from_millis(30));
     };
     let _ = std::fs::remove_file(&src);
+    // A locked archive may leave empty files under the right names.
+    if !status.success() && messages.and_then(|m| m.join().ok()).is_some_and(|m| tar_needs_password(&m)) {
+        let _ = std::fs::remove_dir_all(&dir);
+        bail!(LOCKED);
+    }
     if !status.success() && walk_images(&dir)?.is_empty() {
         let _ = std::fs::remove_dir_all(&dir);
-        bail!("這台電腦內建的解壓縮工具打不開這個 {} 檔（可能損壞、加了密碼，或格式太新）。可以先轉成 cbz 或 zip", ext(path));
+        bail!("這台電腦內建的解壓縮工具打不開這個 {} 檔（可能損壞或格式太新）。可以先轉成 cbz 或 zip", ext(path));
     }
     std::fs::write(&done, b"")?;
     trim_unpacked(&root, &dir);
     Ok(dir)
 }
 
+/// bsdtar has no exit code for this, only words, and different ones for each format.
+fn tar_needs_password(messages: &str) -> bool {
+    let m = messages.to_ascii_lowercase();
+    ["encrypt", "crypto codec", "passphrase"].iter().any(|w| m.contains(w))
+}
+
+/// Renew the mark of a finished unpacked copy, whose age decides what is thrown away first. False: there is none.
+fn touch(done: &Path) -> bool {
+    // Writing nothing into an empty file would leave its time as it was on Windows.
+    File::options().write(true).open(done).map(|f| f.set_modified(std::time::SystemTime::now())).is_ok()
+}
+
 fn tree_size(dir: &Path) -> u64 {
     walkdir::WalkDir::new(dir).into_iter().flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
 }
 
-/// Keep the unpacked copies of the few archives read last.
+/// Keep the unpacked copies of the few archives read last, as many as `Shelf` keeps open.
 fn trim_unpacked(root: &Path, keep: &Path) {
     let Ok(rd) = std::fs::read_dir(root) else { return };
     let mut dirs: Vec<(std::time::SystemTime, PathBuf)> = rd
@@ -302,7 +372,7 @@ fn trim_unpacked(root: &Path, keep: &Path) {
         .map(|p| (std::fs::metadata(p.join(".done")).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH), p))
         .collect();
     dirs.sort();
-    while dirs.len() > 4 {
+    while dirs.len() >= super::OPEN_BOOKS {
         let _ = std::fs::remove_dir_all(dirs.remove(0).1);
     }
 }

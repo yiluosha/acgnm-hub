@@ -162,23 +162,34 @@ fn push(o: &mut Out, raw: &str, ruby: bool, in_rt: bool, in_title: bool, base: &
         return;
     }
     let mut t = String::with_capacity(raw.len());
+    // What this text continues, across inline tags; empty at the start of a paragraph.
+    let before = if in_title {
+        title.as_str()
+    } else if in_rt {
+        ""
+    } else if !base.is_empty() {
+        base.as_str()
+    } else {
+        o.runs.last().map(|r| r.t.as_str()).unwrap_or("")
+    };
+    let gap = |t: &str| {
+        let s = if t.is_empty() { before } else { t };
+        !s.is_empty() && !s.ends_with(' ') && !ends_cjk(s)
+    };
     let mut space = false;
     // Line breaks in the source are only layout; between CJK characters they aren't even a space.
     for c in raw.chars() {
         if matches!(c, ' ' | '\t' | '\r' | '\n') {
             space = true;
-            if c == '\n' || c == '\r' {
-                continue;
-            }
         } else {
-            if space && !(t.is_empty() && raw.starts_with(['\n', '\r'])) && !(is_cjk(c) || t.chars().last().is_some_and(is_cjk)) {
+            if space && !is_cjk(c) && gap(&t) {
                 t.push(' ');
             }
             space = false;
             t.push(c);
         }
     }
-    if space && raw.ends_with(' ') && !t.is_empty() && !t.chars().last().is_some_and(is_cjk) {
+    if space && gap(&t) {
         t.push(' ');
     }
     let t = entities(&t);
@@ -195,6 +206,9 @@ fn push(o: &mut Out, raw: &str, ruby: bool, in_rt: bool, in_title: bool, base: &
 
 fn finish_ruby(o: &mut Out, base: &mut String, rt: &mut String) {
     let (b, r) = (std::mem::take(base), std::mem::take(rt));
+    if b.starts_with(' ') && !b.trim().is_empty() {
+        o.text(" ");
+    }
     if b.trim().is_empty() || r.is_empty() {
         o.text(&b);
     } else {
@@ -202,8 +216,12 @@ fn finish_ruby(o: &mut Out, base: &mut String, rt: &mut String) {
     }
 }
 
-pub fn is_cjk(c: char) -> bool {
-    matches!(c as u32, 0x2e80..=0x9fff | 0xf900..=0xfaff | 0xfe30..=0xfe4f | 0xff00..=0xffef | 0x20000..=0x3ffff | 0x2010..=0x2027)
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32, 0x2e80..=0x9fff | 0xf900..=0xfaff | 0xfe30..=0xfe4f | 0xff00..=0xffef | 0x20000..=0x3ffff)
+}
+/// Dashes, curly quotes and dots are written in every language: what stands before them decides.
+fn ends_cjk(s: &str) -> bool {
+    s.chars().rev().find(|c| !matches!(c, '\u{2010}'..='\u{2027}')).is_some_and(is_cjk)
 }
 
 /// Index of the '>' that ends the tag at the start of `s`, skipping quoted attribute values.
@@ -370,6 +388,18 @@ mod tests {
         assert_eq!(p.blocks[3].kind, Kind::Image(0));
         assert_eq!((p.ids["c1"], p.ids["end"]), (0, 4));
         assert!(p.blocks[2].runs.iter().any(|r| r.b && r.t == "bold"));
+    }
+
+    #[test]
+    fn spaces_across_inline_tags() {
+        let one = |s: &str| texts(&parse(s, |_| None)).join("|");
+        assert_eq!(one("<p>\n  a very\n<i>important</i>\nthing\n</p>"), "a very important thing");
+        assert_eq!(one("<p>a <b>b</b> <i>c</i>\n<a href='x'>d</a>, e <i> f </i> g</p>"), "a b c d, e f g");
+        assert_eq!(one("<p>He said\n“no” to <i>her</i>\n— twice.</p>"), "He said “no” to her — twice.");
+        assert_eq!(one("<p>see\n<ruby>\nTokyo<rt>とうきょう</rt> Tower<rt>たわー</rt></ruby>\nnow</p>"), "see Tokyo Tower now");
+        // Never between Chinese or Japanese characters, whatever the punctuation.
+        assert_eq!(one("<p>他說\n<b>你好</b>\n嗎——\n“好”\n。</p><p>\n<ruby>漢<rt>かん</rt></ruby>\n<i>字</i>\n</p>"), "他說你好嗎——“好”。|漢字");
+        assert_eq!(parse("<title>a\nb</title>", |_| None).title, "a b");
     }
 
     #[test]
