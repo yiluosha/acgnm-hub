@@ -23,6 +23,7 @@ const S = {
   work: null,
   skipShownFor: null,
   askedAt: 0, loadedAt: -1, // when this file was asked for, and when mpv last finished opening one
+  exited: false, // mpv is gone (window closed, crash); play starts it again
 };
 let el = {};
 
@@ -108,8 +109,11 @@ async function setFullscreen(on) {
 }
 
 // ── mpv bridge ──
-const cmd = (...args) => call('player.cmd', { args }).catch((e) => toastErr(e));
-const set = (name, value) => call('player.set', { name, value }).catch((e) => toastErr(e));
+const cmd = async (...args) => { if (!S.exited) return call('player.cmd', { args }).catch((e) => toastErr(e)); };
+const set = async (name, value) => {
+  if (S.exited) return osd('播放器已關閉，按播放重新開啟');
+  return call('player.set', { name, value }).catch((e) => toastErr(e));
+};
 function seekTo(t, exact = true) {
   const d = S.props.duration || S.ctx?.media?.duration || 0;
   t = Math.max(0, d ? Math.min(d - 0.2, t) : t);
@@ -129,7 +133,7 @@ function curTime() {
 function onMpv(m) {
   if (m.type === 'ready') { S.embedded = m.embedded; el.root?.classList.toggle('external-video', S.visible && !S.embedded); return; }
   if (m.type === 'error') { hideResume(); toast('無法播放：' + m.message, { error: true }); return; }
-  if (m.type === 'exited') { if (S.visible) toast('播放器已關閉', { error: true }); return; }
+  if (m.type === 'exited') { onExited(); return; }
   if (m.type === 'eof') { onEof(); return; }
   if (m.type === 'event') {
     if (m.name === 'file-loaded') { S.props['eof-reached'] = false; S.exited = false; S.loadedAt = performance.now(); hideNextCard(); S.resumeCard?.countdown(); }
@@ -150,6 +154,19 @@ function onMpv(m) {
     case 'sub-delay': case 'audio-delay': el.popSync?.(); break;
     case 'track-list': case 'sid': case 'aid': if (S.pop === 'subs' || S.pop === 'audio') renderPop(); break;
   }
+}
+
+/** The mpv window was closed, or mpv crashed. Everything stays on screen; play opens the file here again. */
+function onExited() {
+  S.pos = curTime();
+  Object.assign(S.props, { pause: true, 'paused-for-cache': false });
+  S.exited = true;
+  S.subPos = null;
+  hideNextCard();
+  hideResume();
+  updatePlayBtn();
+  updateBuffering();
+  if (S.visible) { toast('播放器已關閉，按播放可以從這裡繼續', { error: true }); wake(true); }
 }
 
 // ── layout ──
@@ -375,7 +392,11 @@ function wake(stay = false) {
   S.idleTimer = setTimeout(() => { if (!S.props.pause && !S.pop && !S.dragging) el.root.classList.add('idle'); }, 2600);
 }
 
-function togglePause() { set('pause', !S.props.pause); }
+function togglePause() {
+  if (!S.exited) return set('pause', !S.props.pause);
+  const d = S.props.duration || S.ctx.media.duration;
+  return playMedia(S.ctx.media.id, d && S.pos > d - 1 ? 0 : S.pos);
+}
 function changeVolume(d) {
   const v = Math.max(0, Math.min(100, Math.round((S.props.volume ?? 80) + d)));
   if (S.props.mute) set('mute', false);
