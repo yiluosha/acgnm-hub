@@ -292,6 +292,8 @@ static HEAD: Lazy<Regex> = Lazy::new(|| {
 /// Aozora Bunko: 漢字《かんじ》, with ｜ marking where the base starts when that isn't clear.
 static AOZORA_RUBY: Lazy<Regex> = Lazy::new(|| Regex::new(r"｜([^｜《》]{1,30})《([^《》]{1,40})》|([\p{Han}々〆ヶ]{1,20})《([\p{Hiragana}\p{Katakana}ー・]{1,40})》").unwrap());
 static AOZORA_NOTE: Lazy<Regex> = Lazy::new(|| Regex::new(r"［＃[^］]*］").unwrap());
+/// ［＃「一」は中見出し］, ［＃大見出し］…［＃大見出し終わり］, ［＃３字下げ、同行小見出し］. Other notes may quote the word.
+static AOZORA_HEAD: Lazy<Regex> = Lazy::new(|| Regex::new(r"［＃[^］]*[大中小]見出し(?:終わり)?］").unwrap());
 
 fn from_txt(s: &str) -> TextBook {
     let aozora = AOZORA_RUBY.find_iter(s).take(3).count() == 3 || s.contains("［＃");
@@ -299,7 +301,7 @@ fn from_txt(s: &str) -> TextBook {
     let mut starts = vec![];
     let mut blank = 0;
     for line in s.lines() {
-        let marked = aozora && line.contains("見出し");
+        let marked = aozora && AOZORA_HEAD.is_match(line);
         let line = if aozora { AOZORA_NOTE.replace_all(line, "") } else { line.into() };
         let t = line.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
         if t.is_empty() {
@@ -466,6 +468,14 @@ mod tests {
         assert_eq!(b.chapters[0].title, "一");
         // 《書名》 in Chinese is not furigana.
         assert_eq!(from_txt("他讀《紅樓夢》和《水滸傳》與《三國演義》。").blocks[0].text(), "他讀《紅樓夢》和《水滸傳》與《三國演義》。");
+    }
+
+    #[test]
+    fn aozora_headings_are_annotations() {
+        let t = "［＃大見出し］上［＃大見出し終わり］\n新聞の見出しを読んだ。\n「大見出し」［＃「大見出し」に傍点］と彼は言った。\n［＃３字下げ］その一［＃「その一」は同行中見出し］\n終わり。\n";
+        let b = from_txt(t);
+        assert_eq!(b.chapters.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["上", "その一"]);
+        assert_eq!(b.blocks.iter().filter(|b| b.kind == Kind::Para).count(), 3);
     }
 
     #[test]
