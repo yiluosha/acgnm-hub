@@ -278,10 +278,10 @@ function epMenu(ev, e, s, d) {
 function episodeDialog(e, s, d) {
   const reading = isReading(d.work.kind);
   const label = (s.number > 1 ? `第 ${s.number} 季 · ` : '') + (e.number != null ? `第 ${e.number} ${unitOf(s.kind)}` : e.title);
-  modal(() => h('div.stack',
+  modal((close) => h('div.stack',
     h('h2', [d.work.title, label].filter(Boolean).join(' · ')),
     h('div.row', h('span.muted', reading ? '評分' : '這一集的評分'), rating({ type: 'episode', id: e.id, value: e.score, onChange: () => {} })),
-    comments({ type: 'episode', id: e.id, onSeek: (t, c, unit) => e.media[0] && playMedia(e.media[0].id, unit === 'ms' ? t : t - 1), placeholder: formatOf(e) === 'text' ? '寫點什麼…（@段120 標記段落，點一下就能跳過去）' : reading ? '寫點什麼…（@p12 或 @p12-14 標記頁數，點一下就能跳過去）' : '寫點什麼…（@12:34 或 @12:34-13:05 標記片段，點一下就能從那裡播放）' }),
+    comments({ type: 'episode', id: e.id, onSeek: (t, c, unit) => { if (!e.media[0]) return toast(reading ? '這裡還沒有檔案' : '這一集還沒有片源'); close(); playMedia(e.media[0].id, unit === 'ms' ? t : t - 1); }, placeholder: formatOf(e) === 'text' ? '寫點什麼…（@段120 標記段落，點一下就能跳過去）' : reading ? '寫點什麼…（@p12 或 @p12-14 標記頁數，點一下就能跳過去）' : '寫點什麼…（@12:34 或 @12:34-13:05 標記片段，點一下就能從那裡播放）' }),
   ), { wide: true, onClose: () => router.refresh() });
 }
 
