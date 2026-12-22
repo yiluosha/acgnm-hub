@@ -169,9 +169,28 @@ fn is_main(e: &Episode) -> bool {
     matches!(e.kind.as_str(), "main" | "movie")
 }
 
-/// The preferred source of an episode, leaving out files known to be gone.
+/// Whether two entries of seasons being merged are the same one. `there`: how many the target season has.
+fn same_episode(a: &EpisodeView, b: &EpisodeView, there: usize, reading: bool) -> bool {
+    let (x, y) = (&a.episode, &b.episode);
+    if x.kind != y.kind || x.number != y.number {
+        return false;
+    }
+    let (tx, ty) = (x.title.trim().to_lowercase(), y.title.trim().to_lowercase());
+    if x.number.is_some() || (tx == ty && !tx.is_empty()) {
+        return true;
+    }
+    // Neither number nor title: a movie, an opening. For books only the other language of the only one there is.
+    let langs = |e: &EpisodeView| e.media.iter().map(|m| m.lang.split('-').next().unwrap_or("").to_string()).collect::<Vec<_>>();
+    let (lx, ly) = (langs(a), langs(b));
+    tx == ty && (!reading || (there == 1 && !lx.is_empty() && !ly.is_empty() && lx.iter().chain(&ly).all(|l| !l.is_empty()) && lx.iter().all(|l| !ly.contains(l))))
+}
+
+/// The source of an episode to open: the version that was being read or watched (e.g. the Japanese one), or
+/// the preferred one. Never a file known to be gone.
 fn playable(e: &EpisodeView) -> Option<&Media> {
-    e.media.iter().find(|m| !m.missing)
+    let begun = e.progress.as_ref().filter(|p| !p.finished).map(|p| p.media_id);
+    let there = || e.media.iter().filter(|m| !m.missing);
+    there().find(|m| Some(m.id) == begun).or_else(|| there().next())
 }
 
 fn row_progress(r: &Row) -> rusqlite::Result<Progress> {
@@ -338,13 +357,14 @@ impl Store {
         Ok(n)
     }
 
-    /// Merge `from` into `into`: seasons, tags, creators, relations, comments, ratings (kept if target had none).
+    /// Merge `from` into `into`: seasons and episodes (equal ones become one, with the sources of both), tags,
+    /// creators, relations, comments, ratings (kept if target had none).
     pub fn merge_works(&self, into: i64, from: i64) -> Result<()> {
         if into == from {
             bail!("不能把作品合併到自己");
         }
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute("UPDATE seasons SET work_id=?1 WHERE work_id=?2", params![into, from])?;
+        self.merge_seasons(into, from)?;
         tx.execute("INSERT OR IGNORE INTO work_tags (work_id, tag_id) SELECT ?1, tag_id FROM work_tags WHERE work_id=?2", params![into, from])?;
         tx.execute("INSERT OR IGNORE INTO work_creators (work_id, creator_id, role) SELECT ?1, creator_id, role FROM work_creators WHERE work_id=?2", params![into, from])?;
         tx.execute("INSERT OR IGNORE INTO relations (from_work, to_work, kind) SELECT ?1, to_work, kind FROM relations WHERE from_work=?2 AND to_work<>?1", params![into, from])?;
@@ -362,8 +382,56 @@ impl Store {
             [],
         )?;
         tx.execute("DELETE FROM works WHERE id=?1", [from])?;
+        self.refresh_auto_status(into)?;
         tx.commit()?;
-        // Fold title of merged work into alt titles.
+        Ok(())
+    }
+
+    fn merge_seasons(&self, into: i64, from: i64) -> Result<()> {
+        let have = self.seasons(into)?;
+        for s in self.seasons(from)? {
+            // Like the scanners: videos go by season number, volumes and chapters by kind.
+            let same = |t: &&Season| {
+                let kind = if reading_unit(&t.kind).or(reading_unit(&s.kind)).is_some() { t.kind == s.kind } else { t.number == s.number };
+                kind && (t.title.is_empty() || s.title.is_empty() || t.title == s.title)
+            };
+            let Some(t) = have.iter().find(same) else {
+                self.conn.execute("UPDATE seasons SET work_id=?1 WHERE id=?2", params![into, s.id])?;
+                continue;
+            };
+            let there = self.episode_views(t.id)?;
+            for e in self.episode_views(s.id)? {
+                match there.iter().find(|x| same_episode(x, &e, there.len(), reading_unit(&t.kind).is_some())) {
+                    Some(x) => self.merge_episode(x.episode.id, &e.episode)?,
+                    None => {
+                        self.conn.execute("UPDATE episodes SET season_id=?1 WHERE id=?2", params![t.id, e.episode.id])?;
+                    }
+                }
+            }
+            self.move_feedback("season", s.id, "season", t.id)?;
+            self.conn.execute("UPDATE subscriptions SET season_id=?1 WHERE season_id=?2", params![t.id, s.id])?;
+            let mut p = SeasonPatch { year: Some(t.year.or(s.year)), ..Default::default() };
+            if t.title.is_empty() {
+                p.title = Some(s.title);
+            }
+            if t.skip_intro_start.or(t.skip_intro_end).or(t.skip_outro_start).is_none() {
+                (p.skip_intro_start, p.skip_intro_end, p.skip_outro_start) = (Some(s.skip_intro_start), Some(s.skip_intro_end), Some(s.skip_outro_start));
+            }
+            self.update_season(t.id, &p)?;
+            self.conn.execute("DELETE FROM seasons WHERE id=?1", [s.id])?;
+        }
+        Ok(())
+    }
+
+    /// Progress belongs to the sources, so it comes along with them.
+    fn merge_episode(&self, into: i64, from: &Episode) -> Result<()> {
+        self.conn.execute("UPDATE media SET episode_id=?1 WHERE episode_id=?2", params![into, from.id])?;
+        self.move_feedback("episode", from.id, "episode", into)?;
+        self.conn.execute(
+            "UPDATE episodes SET title=CASE title WHEN '' THEN ?2 ELSE title END, is_new=min(is_new, ?3), watched=max(watched, ?4) WHERE id=?1",
+            params![into, from.title, from.is_new, from.watched],
+        )?;
+        self.conn.execute("DELETE FROM episodes WHERE id=?1", [from.id])?;
         Ok(())
     }
 
@@ -629,8 +697,7 @@ impl Store {
             let e = &seasons[si].episodes[ei];
             if let (Some(p), Some(m)) = (&e.progress, playable(e)) {
                 if !p.finished && has_begun(m, p.position) {
-                    // The version that was being read or watched (e.g. the Japanese one), if it's still there.
-                    return Ok(Some(e.media.iter().find(|m| m.id == p.media_id && !m.missing).unwrap_or(m).id));
+                    return Ok(Some(m.id));
                 }
             }
         }

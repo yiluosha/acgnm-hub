@@ -339,3 +339,57 @@ fn episodes_without_a_source_can_be_watched() {
     s.set_watched("episode", e2, false).unwrap();
     assert!(!seen(0) && !seen(1));
 }
+
+#[test]
+fn merging_folds_equal_seasons_and_episodes() {
+    let s = store();
+    let (a, sa, ea, ma) = series(&s, "Frieren", 2);
+    let (b, sb, eb, mb) = series(&s, "葬送", 3);
+    s.set_watched("episode", eb[0], true).unwrap();
+    s.save_progress(mb[1], 300.0, Some(1440.0)).unwrap();
+    s.set_rating("episode", ea[0], Some(9.0)).unwrap();
+    s.set_rating("episode", eb[0], Some(5.0)).unwrap();
+    s.set_rating("episode", eb[1], Some(6.0)).unwrap();
+    s.set_rating("season", sb, Some(7.0)).unwrap();
+    s.add_comment("episode", eb[1], "二", None).unwrap();
+    s.add_comment("season", sb, "季", None).unwrap();
+    s.update_season(sb, &SeasonPatch { skip_intro_end: Some(Some(90.0)), year: Some(Some(2023)), ..Default::default() }).unwrap();
+    s.conn.execute("INSERT INTO subscriptions (work_id, season_id, provider, url, created_at) VALUES (?1, ?2, 'feed', 'x', 0)", [b, sb]).unwrap();
+    // Specials of the same number but another name are not the same season.
+    s.add_season(a, Some(2), "鎮魂歌篇", "tv").unwrap();
+    s.add_season(b, Some(2), "劇場版", "movie").unwrap();
+    s.merge_works(a, b).unwrap();
+
+    let d = s.work_detail(a).unwrap();
+    assert_eq!(d.seasons.iter().map(|x| x.season.title.as_str()).collect::<Vec<_>>(), ["", "鎮魂歌篇", "劇場版"]);
+    let one = &d.seasons[0];
+    assert_eq!((one.season.id, one.season.skip_intro_end, one.season.year, one.score, one.comment_count), (sa, Some(90.0), Some(2023), Some(7.0), 1));
+    assert_eq!(one.episodes.iter().map(|e| (e.episode.number, e.media.len())).collect::<Vec<_>>(), [(Some(1.0), 2), (Some(2.0), 2), (Some(3.0), 1)]);
+    assert!(one.episodes[0].progress.as_ref().unwrap().finished);
+    assert_eq!(one.episodes[1].progress.as_ref().unwrap().position, 300.0);
+    assert_eq!(one.episodes.iter().map(|e| e.score).collect::<Vec<_>>(), [Some(9.0), Some(6.0), None], "the target's own rating stays");
+    assert_eq!(one.episodes[1].comment_count, 1);
+    assert_eq!(d.next_up, Some(mb[1]));
+    assert_eq!(s.play_context(ma[0]).unwrap().next_media_id.map(|m| s.get_media(m).unwrap().episode_id), Some(Some(ea[1])));
+    assert_eq!(s.list_subscriptions(Some(a)).unwrap()[0].season_id, Some(sa));
+}
+
+#[test]
+fn merging_books_joins_volumes_and_language_versions_only() {
+    let s = store();
+    let book = |title: &str, lang: &str, part: &str| {
+        let w = s.create_work("novel", title).unwrap().id;
+        let se = s.add_season(w, None, "", "book").unwrap().id;
+        let e = s.add_episode(se, None, part, "main").unwrap().id;
+        let m = s.reading_media(std::path::Path::new(&format!("/{title}.txt")), "text").unwrap().id;
+        s.set_media_lang(m, lang).unwrap();
+        s.attach_media(m, Some(e)).unwrap();
+        w
+    };
+    let count = |w: i64| s.season_views(w).unwrap().iter().map(|x| x.episodes.len()).collect::<Vec<_>>();
+    let (ja, zh, other) = (book("旅", "ja", ""), book("旅行", "zh-Hant", ""), book("別的書", "zh-Hant", ""));
+    s.merge_works(ja, zh).unwrap();
+    assert_eq!(count(ja), [1], "two languages of one book");
+    s.merge_works(ja, other).unwrap();
+    assert_eq!(count(ja), [2], "another book stays its own");
+}

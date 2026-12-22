@@ -231,8 +231,10 @@ function episodeRow(e, s, d) {
   const pages = e.media.filter((m) => m.source === 'web');
   const langs = fmt === 'text' ? [...new Set(e.media.map((m) => ({ ja: '日文', zh: '中文', 'zh-Hant': '繁中', 'zh-Hans': '簡中', en: '英文' })[m.lang]).filter(Boolean))] : [];
   const no = main ? (e.number ?? '•') : (e.kind.toUpperCase() + (e.number ?? ''));
+  // Of several equal sources, the one that was begun.
+  const media = (p && !watched && e.media.find((m) => m.id === p.mediaId && !m.missing && m.source === e.media[0].source)) || e.media[0];
   const row = h('div.ep' + (watched ? '.watched' : '') + (missing ? '.missing' : ''), {
-    onclick: () => (e.media.length && !missing ? playMedia(e.media[0].id) : can('episodes.addSource') ? addSource(e, d.work.kind) : toast(missing ? '筆電上的檔案已經刪除了' : reading ? '這裡還沒有檔案' : '這一集還沒有片源')),
+    onclick: () => (e.media.length && !missing ? playMedia(media.id) : can('episodes.addSource') ? addSource(e, d.work.kind) : toast(missing ? '筆電上的檔案已經刪除了' : reading ? '這裡還沒有檔案' : '這一集還沒有片源')),
     oncontextmenu: (ev) => { ev.preventDefault(); epMenu(ev, e, s, d); },
   },
     h('div.no', no),
@@ -421,7 +423,7 @@ function workMenu(anchor, w, d) {
     { text: w.doujin ? '同人原作…' : '標記為同人作品…', icon: 'doujin', run: () => doujinDialog(w, d) },
     { text: '設定世界觀', icon: 'universe', run: () => universeDialog(w, d) },
     '-',
-    { text: '把另一部作品合併進來…', icon: 'merge', run: () => modal(workPicker({ exclude: w.id, title: `合併到「${w.title}」`, extra: h('div.muted', { style: { marginBottom: '10px' } }, '選中的作品的季、集數、tag、留言會移到這裡，然後刪除那一筆。'), onPick: async (o) => {
+    { text: '把另一部作品合併進來…', icon: 'merge', run: () => modal(workPicker({ exclude: w.id, title: `合併到「${w.title}」`, extra: h('div.muted', { style: { marginBottom: '10px' } }, '選中的作品的季、集數、tag、留言會移到這裡，然後刪除那一筆。相同的季和集數會合成一個，片源和看過紀錄都保留。'), onPick: async (o) => {
       if (await confirmBox(`把「${o.title}」合併到「${w.title}」？`, null, { ok: '合併' })) { await call('works.merge', { into: w.id, from: o.id }); router.refresh(); }
     } }), { wide: true }) },
     { text: '刪除作品', icon: 'trash', danger: true, run: async () => {

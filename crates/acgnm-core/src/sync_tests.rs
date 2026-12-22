@@ -274,6 +274,27 @@ fn moving_seasons_then_deleting_the_old_work_keeps_them() {
 }
 
 #[test]
+fn folding_equal_episodes_travels() {
+    let (a, b) = (store(), store());
+    let (w, e, m) = sample(&a);
+    let into = a.create_work("anime", "正確的作品").unwrap().id;
+    let se = a.add_season(into, Some(1), "", "tv").unwrap().id;
+    let keep = a.add_episode(se, Some(1.0), "", "main").unwrap().id;
+    a.set_rating("episode", e, Some(8.0)).unwrap();
+    a.add_comment("episode", e, "好", None).unwrap();
+    a.set_watched("media", m, true).unwrap();
+    sync(&a, &b);
+    a.merge_works(into, w).unwrap();
+    assert_eq!(a.get_media(m).unwrap().episode_id, Some(keep));
+    sync(&a, &b);
+    let d = b.work_detail(id(&b, "正確的作品")).unwrap();
+    let ev = &d.seasons[0].episodes[0];
+    assert_eq!((d.seasons.len(), d.seasons[0].episodes.len(), ev.media.len(), ev.score, ev.comment_count), (1, 1, 1, Some(8.0), 1));
+    assert!(ev.progress.as_ref().unwrap().finished);
+    assert_eq!(dump(&a), dump(&b));
+}
+
+#[test]
 fn same_tag_and_url_made_on_both_devices_become_one() {
     let (a, b) = (store(), store());
     sample(&a);
