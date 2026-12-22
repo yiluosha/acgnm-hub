@@ -232,8 +232,8 @@ export function novelView(host) {
     down(d) { if (vertical()) return d > 0 ? this.forward() : this.backward(); by(d * 90, false); },
     side(d) {
       if (vertical()) return d < 0 ? this.forward() : this.backward();
-      if (c + d < 0) return host.atStart();
-      if (c + d >= chapters.length) return host.atEnd();
+      // No chapter on that side: go through the rest of this one before saying it is over.
+      if (!chapters[c + d]) return d > 0 ? this.forward() : this.backward();
       show(c + d);
     },
     jump(d) { this.goTo(d < 0 ? 0 : text.total - 1); },
