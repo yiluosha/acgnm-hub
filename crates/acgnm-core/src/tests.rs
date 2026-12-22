@@ -532,6 +532,22 @@ fn merging_guesses_no_episode() {
 }
 
 #[test]
+fn covers_a_backup_names_stay() {
+    let t = tempfile::tempdir().unwrap();
+    let (path, dir) = (t.path().join("library.db"), t.path().join("covers"));
+    std::fs::create_dir(&dir).unwrap();
+    db::create_old(&path, 6).unwrap().execute("INSERT INTO works (id, title, cover, created_at, updated_at) VALUES (1, 'a', 'cover/old.jpg', 1, 1)", []).unwrap();
+    let mut s = Store::new(db::open(&path).unwrap());
+    s.covers_dir = Some(dir.clone());
+    for c in ["old.jpg", "new.jpg", "newer.jpg"] {
+        std::fs::write(dir.join(c), b"x").unwrap();
+        s.update_work(1, &WorkPatch { cover: Some(format!("cover/{c}")), ..Default::default() }).unwrap();
+    }
+    assert!(dir.join("old.jpg").exists(), "library-backup-v6.db still shows it");
+    assert!(!dir.join("new.jpg").exists() && dir.join("newer.jpg").exists());
+}
+
+#[test]
 fn a_cover_file_goes_with_its_last_user() {
     let t = tempfile::tempdir().unwrap();
     let dir = t.path().join("covers");

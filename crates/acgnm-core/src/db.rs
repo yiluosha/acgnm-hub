@@ -296,6 +296,7 @@ const MIGRATIONS: &[&str] = &[
 
 /// A library older than this is copied before it is upgraded, so the user can go back to the previous app.
 const BACKUP_BEFORE: i64 = 7;
+const BACKUP_NAME: &str = "library-backup-v";
 
 pub fn open(path: &Path) -> Result<Connection> {
     if let Some(dir) = path.parent() {
@@ -304,13 +305,26 @@ pub fn open(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version > 0 && version < BACKUP_BEFORE {
-        let backup = path.with_file_name(format!("library-backup-v{version}.db"));
+        let backup = path.with_file_name(format!("{BACKUP_NAME}{version}.db"));
         if !backup.exists() {
             conn.execute("VACUUM INTO ?1", [backup.to_string_lossy()])?;
         }
     }
     init(&conn)?;
     Ok(conn)
+}
+
+/// Whether a copy kept from before an upgrade names this cover. Going back to that copy must not lose pictures.
+pub fn backup_has_cover(conn: &Connection, cover: &str) -> bool {
+    let Some(dir) = conn.path().map(Path::new).and_then(Path::parent).filter(|d| !d.as_os_str().is_empty()) else { return false };
+    let names = |path: &Path| -> rusqlite::Result<bool> {
+        let old = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        old.query_row("SELECT EXISTS (SELECT 1 FROM works WHERE cover=?1 COLLATE NOCASE)", [cover], |r| r.get(0))
+    };
+    std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).any(|p| {
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        name.starts_with(BACKUP_NAME) && name.ends_with(".db") && names(&p).unwrap_or(true)
+    })
 }
 
 /// A second connection that can only read. Used by LAN sharing, so browsing from another device never

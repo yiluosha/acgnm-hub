@@ -1,5 +1,5 @@
 use crate::anchors;
-use crate::db::now;
+use crate::db::{self, now};
 use crate::model::*;
 use crate::parse::title_key;
 use anyhow::{anyhow, bail, Result};
@@ -347,8 +347,9 @@ impl Store {
         self.get_work(id)
     }
 
-    /// Delete a cover's file unless a work still uses it. Only plain names in the covers folder: `cover` can
-    /// also be a page of a comic ("thumb/…"), and a synced one may be anything.
+    /// Delete a cover's file unless a work still uses it, here or in the copy kept from before an upgrade. Only
+    /// plain names in the covers folder: `cover` can also be a page of a comic ("thumb/…"), and a synced one may
+    /// be anything.
     pub(crate) fn drop_cover(&self, cover: &str) {
         let (Some(dir), Some(name)) = (&self.covers_dir, cover.strip_prefix("cover/")) else { return };
         if name.is_empty() || name.contains(['/', '\\', ':']) || name.contains("..") {
@@ -356,7 +357,7 @@ impl Store {
         }
         // Windows file names ignore case.
         let used = self.conn.query_row("SELECT EXISTS (SELECT 1 FROM works WHERE cover=?1 COLLATE NOCASE)", [cover], |r| r.get(0)).unwrap_or(true);
-        if !used {
+        if !used && !db::backup_has_cover(&self.conn, cover) {
             let _ = std::fs::remove_file(dir.join(name));
         }
     }
