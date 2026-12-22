@@ -3,7 +3,7 @@
 use crate::library::{episode_label, Store};
 use crate::parse::{folder_season, is_extras_folder, is_generic_folder, is_video_ext, parse_filename, parse_folder_title};
 use anyhow::Result;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -238,19 +238,6 @@ pub fn scan_with(store: &Store, roots: &[PathBuf], opt: &ScanOptions) -> Result<
     Ok(rep)
 }
 
-/// The show a file belongs to by its name. The comic or novel of the same name is another work.
-fn find_work(store: &Store, title: &str) -> Result<Option<i64>> {
-    Ok(store
-        .conn
-        .query_row(
-            "SELECT k.work_id FROM work_keys k JOIN works w ON w.id=k.work_id
-             WHERE k.key=?1 AND w.kind NOT IN ('comic','novel','illustration') ORDER BY w.kind IN ('anime','movie') DESC, w.id LIMIT 1",
-            [crate::parse::title_key(title)],
-            |r| r.get(0),
-        )
-        .optional()?)
-}
-
 /// What the scanned folder itself is called, for when it is one show's own folder ("Frieren", "Frieren/Season 1").
 fn root_names(root: &Path) -> Vec<String> {
     let mut out = vec![];
@@ -308,7 +295,7 @@ fn file_one(store: &Store, root: &Path, path: &Path, opt: &ScanOptions) -> Resul
     }
     let mut work_id = None;
     for c in &candidates {
-        if let Some(w) = find_work(store, c)? {
+        if let Some(w) = store.find_work_of_kind(c, "anime")? {
             work_id = Some(w);
             break;
         }

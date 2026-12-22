@@ -491,6 +491,22 @@ impl Store {
         Ok(())
     }
 
+    /// The work of this title that could be what `kind` says: a video is never filed into the comic or novel
+    /// of the same name, nor the other way round.
+    pub fn find_work_of_kind(&self, title: &str, kind: &str) -> Result<Option<i64>> {
+        let video = !matches!(kind, "comic" | "novel" | "illustration");
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT k.work_id FROM work_keys k JOIN works w ON w.id=k.work_id
+                 WHERE k.key=?1 AND k.key<>'' AND (w.kind=?2 OR (?3 AND w.kind NOT IN ('comic','novel','illustration')))
+                 ORDER BY w.kind=?2 DESC, w.kind IN ('anime','movie') DESC, w.id LIMIT 1",
+                rusqlite::params![title_key(title), kind, video],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn find_work_by_title(&self, title: &str) -> Result<Option<i64>> {
         let k = title_key(title);
         if k.is_empty() {

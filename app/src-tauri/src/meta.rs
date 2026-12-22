@@ -2,7 +2,6 @@
 //! studio / original creator, and related works (sequel, prequel, source...).
 
 use acgnm_core::model::WorkPatch;
-use acgnm_core::parse::title_key;
 use acgnm_core::Store;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
@@ -178,7 +177,7 @@ pub fn apply(store: &Store, work_id: i64, m: &Value, cover: Option<String>, add_
         let Some(kind) = e["relationType"].as_str().and_then(relation_kind) else { continue };
         let n = &e["node"];
         let titles = [n["title"]["romaji"].as_str().unwrap_or(""), n["title"]["native"].as_str().unwrap_or("")];
-        let existing = titles.iter().filter(|t| !t.is_empty()).find_map(|t| store.find_work_by_title(t).ok().flatten());
+        let existing = titles.iter().filter(|t| !t.is_empty()).find_map(|t| store.find_work_of_kind(t, kind_of(n)).ok().flatten());
         let by_ext: Option<i64> = store
             .conn
             .query_row("SELECT id FROM works WHERE json_extract(external_ids, '$.anilist') = ?1", [n["id"].as_i64().unwrap_or(-1)], |r| r.get(0))
@@ -195,7 +194,6 @@ pub fn apply(store: &Store, work_id: i64, m: &Value, cover: Option<String>, add_
             })),
         }
     }
-    let _ = title_key; // matching uses work keys via find_work_by_title
     Ok(json!({ "linked": linked, "unlinked": unlinked }))
 }
 
@@ -229,5 +227,15 @@ mod tests {
         let new = add_related(&store, id, "comic", "Manga", "source", &json!({ "id": 2, "type": "MANGA" }), None).unwrap();
         assert_eq!(store.related_works(id).unwrap()[0].relation, "source");
         assert_eq!((works(), store.get_work(new).unwrap().kind.as_str()), (2, "comic"));
+    }
+
+    #[test]
+    fn relations_link_to_the_right_kind() {
+        let (store, id) = library();
+        let node = json!({ "id": 5, "type": "MANGA", "format": "MANGA", "title": { "romaji": "Show" } });
+        let m = json!({ "relations": { "edges": [{ "relationType": "SOURCE", "node": node }] } });
+        assert_eq!(apply(&store, id, &m, None, false).unwrap()["unlinked"][0]["anilistId"], 5);
+        let comic = store.create_work("comic", "Show").unwrap().id;
+        assert_eq!(apply(&store, id, &m, None, false).unwrap()["linked"][0]["workId"], comic);
     }
 }
