@@ -173,20 +173,43 @@ fn is_main(e: &Episode) -> bool {
     matches!(e.kind.as_str(), "main" | "movie")
 }
 
-/// Whether two entries of seasons being merged are the same one. `there`: how many the target season has.
-fn same_episode(a: &EpisodeView, b: &EpisodeView, there: usize, reading: bool) -> bool {
-    let (x, y) = (&a.episode, &b.episode);
-    if x.kind != y.kind || x.number != y.number {
-        return false;
-    }
-    let (tx, ty) = (x.title.trim().to_lowercase(), y.title.trim().to_lowercase());
-    if x.number.is_some() || (tx == ty && !tx.is_empty()) {
-        return true;
-    }
-    // Neither number nor title: a movie, an opening. For books only the other language of the only one there is.
+/// The one entry of `into` that `x`, one of `from`, matches. None when several on either side do: merging can't
+/// be undone, so nothing is guessed.
+fn only_match<'a, T>(x: &T, from: &[T], into: &'a [T], same: impl Fn(&T, &T) -> bool) -> Option<&'a T> {
+    let mut found = into.iter().filter(|t| same(t, x));
+    let t = found.next()?;
+    (found.next().is_none() && from.iter().filter(|s| same(t, s)).count() == 1).then_some(t)
+}
+
+/// The season that `s` becomes part of when its work is merged. `same_work`: the works share a name.
+fn same_season<'a>(s: &Season, from: &[Season], into: &'a [Season], same_work: bool) -> Option<&'a Season> {
+    let reading = reading_unit(&s.kind).is_some();
+    // Volumes and chapters go by kind and videos by number, like the scanners. A season 1 can be a movie or a series.
+    let counted = |a: &Season, b: &Season| if reading || reading_unit(&a.kind).is_some() { a.kind == b.kind } else { a.number == b.number && (a.number == 0 || a.kind == b.kind) };
+    let found = only_match(s, from, into, |a, b| counted(a, b) && a.title.trim() == b.title.trim())
+        // The other work may just not have a title for it. For books that would be a list of one volume among others.
+        .or_else(|| only_match(s, from, into, counted).filter(|t| !reading && (t.title.trim().is_empty() || s.title.trim().is_empty())));
+    found.filter(|t| (s.kind != "movie" || same_work) && (t.year.is_none() || s.year.is_none() || t.year == s.year))
+}
+
+/// The episode that `e` becomes another source of, in a season that is merged into another.
+fn same_episode<'a>(e: &EpisodeView, from: &[EpisodeView], into: &'a [EpisodeView], reading: bool, same_work: bool) -> Option<&'a EpisodeView> {
+    let title = |x: &EpisodeView| x.episode.title.trim().to_lowercase();
+    let counted = |a: &EpisodeView, b: &EpisodeView| a.episode.kind == b.episode.kind && a.episode.number == b.episode.number;
     let langs = |e: &EpisodeView| e.media.iter().map(|m| m.lang.split('-').next().unwrap_or("").to_string()).collect::<Vec<_>>();
-    let (lx, ly) = (langs(a), langs(b));
-    tx == ty && (!reading || (there == 1 && !lx.is_empty() && !ly.is_empty() && lx.iter().chain(&ly).all(|l| !l.is_empty()) && lx.iter().all(|l| !ly.contains(l))))
+    let translated = |t: &EpisodeView| {
+        let (a, b) = (langs(t), langs(e));
+        reading && !a.is_empty() && !b.is_empty() && a.iter().chain(&b).all(|l| !l.is_empty()) && a.iter().all(|l| !b.contains(l))
+    };
+    let (numbered, untitled) = (e.episode.number.is_some(), title(e).is_empty());
+    only_match(e, from, into, |a, b| counted(a, b) && title(a) == title(b)).filter(|_| numbered || !untitled).or_else(|| {
+        only_match(e, from, into, counted).filter(|t| match (numbered, untitled && title(t).is_empty()) {
+            (true, _) => untitled || title(t).is_empty() || translated(t),
+            // Neither number nor title: a movie, an opening. For books only the other language of the only one there is.
+            (false, true) if reading => into.len() == 1 && translated(t),
+            (false, both) => both && same_work,
+        })
+    })
 }
 
 /// The source of an episode to open: the version that was being read or watched (e.g. the Japanese one), or
@@ -424,32 +447,41 @@ impl Store {
         Ok(())
     }
 
+    /// Only what is clearly the same becomes one; everything else moves over as it is.
     fn merge_seasons(&self, into: i64, from: i64) -> Result<()> {
-        let have = self.seasons(into)?;
-        for s in self.seasons(from)? {
-            // Like the scanners: videos go by season number, volumes and chapters by kind.
-            let same = |t: &&Season| {
-                let kind = if reading_unit(&t.kind).or(reading_unit(&s.kind)).is_some() { t.kind == s.kind } else { t.number == s.number };
-                kind && (t.title.is_empty() || s.title.is_empty() || t.title == s.title)
-            };
-            let Some(t) = have.iter().find(same) else {
-                self.conn.execute("UPDATE seasons SET work_id=?1 WHERE id=?2", params![into, s.id])?;
+        // Two films in one work are both "season 1" without a number or title: only their names tell them apart.
+        let same_work: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM work_keys a JOIN work_keys b ON b.key=a.key WHERE a.work_id=?1 AND b.work_id=?2)
+               AND NOT EXISTS (SELECT 1 FROM works a JOIN works b ON b.year<>a.year WHERE a.id=?1 AND b.id=?2)",
+            [into, from],
+            |r| r.get(0),
+        )?;
+        let old_title = self.get_work(from)?.title;
+        let (have, incoming) = (self.seasons(into)?, self.seasons(from)?);
+        for s in &incoming {
+            let reading = reading_unit(&s.kind).is_some();
+            let Some(t) = same_season(s, &incoming, &have, same_work) else {
+                // Beside another season of that number, it needs a name to be told apart.
+                let title = if !reading && s.title.is_empty() && have.iter().any(|t| t.number == s.number) { &old_title } else { &s.title };
+                self.conn.execute("UPDATE seasons SET work_id=?1, title=?3 WHERE id=?2", params![into, s.id, title])?;
                 continue;
             };
-            let there = self.episode_views(t.id)?;
-            for e in self.episode_views(s.id)? {
-                match there.iter().find(|x| same_episode(x, &e, there.len(), reading_unit(&t.kind).is_some())) {
-                    Some(x) => self.merge_episode(x.episode.id, &e.episode)?,
-                    None => {
-                        self.conn.execute("UPDATE episodes SET season_id=?1 WHERE id=?2", params![t.id, e.episode.id])?;
-                    }
+            let (there, eps) = (self.episode_views(t.id)?, self.episode_views(s.id)?);
+            for e in &eps {
+                if let Some(x) = same_episode(e, &eps, &there, reading, same_work) {
+                    self.merge_episode(x.episode.id, &e.episode)?;
+                    continue;
                 }
+                let nameless = |e: &Episode| e.number.is_none() && e.title.is_empty();
+                let clash = nameless(&e.episode) && there.iter().any(|x| nameless(&x.episode) && x.episode.kind == e.episode.kind);
+                let title = if clash { &old_title } else { &e.episode.title };
+                self.conn.execute("UPDATE episodes SET season_id=?1, title=?3 WHERE id=?2", params![t.id, e.episode.id, title])?;
             }
             self.move_feedback("season", s.id, "season", t.id)?;
             self.conn.execute("UPDATE subscriptions SET season_id=?1 WHERE season_id=?2", params![t.id, s.id])?;
             let mut p = SeasonPatch { year: Some(t.year.or(s.year)), ..Default::default() };
             if t.title.is_empty() {
-                p.title = Some(s.title);
+                p.title = Some(s.title.clone());
             }
             if t.skip_intro_start.or(t.skip_intro_end).or(t.skip_outro_start).is_none() {
                 (p.skip_intro_start, p.skip_intro_end, p.skip_outro_start) = (Some(s.skip_intro_start), Some(s.skip_intro_end), Some(s.skip_outro_start));
