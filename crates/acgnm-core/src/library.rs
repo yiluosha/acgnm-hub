@@ -152,6 +152,15 @@ fn has_begun(m: &Media, position: f64) -> bool {
     position > if m.is_reading() { 0.0 } else { 5.0 }
 }
 
+fn is_main(e: &Episode) -> bool {
+    matches!(e.kind.as_str(), "main" | "movie")
+}
+
+/// The preferred source of an episode, leaving out files known to be gone.
+fn playable(e: &EpisodeView) -> Option<&Media> {
+    e.media.iter().find(|m| !m.missing)
+}
+
 fn row_progress(r: &Row) -> rusqlite::Result<Progress> {
     Ok(Progress { media_id: r.get(0)?, position: r.get(1)?, duration: r.get(2)?, finished: r.get(3)?, play_count: r.get(4)?, updated_at: r.get(5)? })
 }
@@ -572,7 +581,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// First unfinished main episode after the last one watched, with playable media.
+    /// First unfinished main episode after the last main one watched, with playable media.
     pub fn next_up(&self, work_id: i64) -> Result<Option<i64>> {
         let seasons = self.season_views(work_id)?;
         let mut last_watched: Option<(usize, usize)> = None;
@@ -580,7 +589,8 @@ impl Store {
         for (si, s) in seasons.iter().enumerate() {
             for (ei, e) in s.episodes.iter().enumerate() {
                 if let Some(p) = &e.progress {
-                    if p.finished {
+                    // Specials come after all seasons, so a finished one says nothing about where you are.
+                    if p.finished && is_main(&e.episode) {
                         last_watched = Some((si, ei));
                     }
                     if last_touched.map(|(t, _)| p.updated_at > t).unwrap_or(true) {
@@ -592,7 +602,7 @@ impl Store {
         // Resume an unfinished most-recent episode first.
         if let Some((_, (si, ei))) = last_touched {
             let e = &seasons[si].episodes[ei];
-            if let (Some(p), Some(m)) = (&e.progress, e.media.first()) {
+            if let (Some(p), Some(m)) = (&e.progress, playable(e)) {
                 if !p.finished && has_begun(m, p.position) {
                     // The version that was being read or watched (e.g. the Japanese one), if it's still there.
                     return Ok(Some(e.media.iter().find(|m| m.id == p.media_id && !m.missing).unwrap_or(m).id));
@@ -607,8 +617,8 @@ impl Store {
         Ok(flat
             .iter()
             .skip(start)
-            .find(|e| matches!(e.episode.kind.as_str(), "main" | "movie") && !e.media.is_empty() && !e.progress.as_ref().map(|p| p.finished).unwrap_or(false))
-            .and_then(|e| e.media.first().map(|m| m.id)))
+            .filter(|e| is_main(&e.episode) && !e.progress.as_ref().map(|p| p.finished).unwrap_or(false))
+            .find_map(|e| playable(e).map(|m| m.id)))
     }
 
     // ───────────────────────── seasons & episodes ─────────────────────────
@@ -1039,18 +1049,18 @@ impl Store {
     pub fn continue_watching(&self, limit: i64) -> Result<Vec<ContinueItem>> {
         // Latest progress per work (or per loose media), unfinished first, then "next episode" for finished ones.
         let mut st = self.conn.prepare(
-            "SELECT p.media_id, p.position, p.duration, p.finished, p.updated_at, s.work_id
+            "SELECT p.media_id, p.position, p.duration, p.finished, p.updated_at, s.work_id, m.missing
              FROM progress p JOIN media m ON m.id=p.media_id
              LEFT JOIN episodes e ON e.id=m.episode_id LEFT JOIN seasons s ON s.id=e.season_id
              WHERE m.format<>'image' AND m.hidden=0
              ORDER BY p.updated_at DESC LIMIT 400",
         )?;
-        let rows: Vec<(i64, f64, Option<f64>, bool, i64, Option<i64>)> = st
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+        let rows: Vec<(i64, f64, Option<f64>, bool, i64, Option<i64>, bool)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let mut seen_works = std::collections::HashSet::new();
         let mut out = vec![];
-        for (media_id, position, duration, finished, updated_at, work_id) in rows {
+        for (media_id, position, duration, finished, updated_at, work_id, missing) in rows {
             if out.len() as i64 >= limit {
                 break;
             }
@@ -1059,7 +1069,7 @@ impl Store {
                     if !seen_works.insert(w) {
                         continue;
                     }
-                    if finished {
+                    if finished || missing {
                         match self.next_up(w)? {
                             Some(n) => n,
                             None => continue,
@@ -1069,7 +1079,7 @@ impl Store {
                     }
                 }
                 None => {
-                    if finished {
+                    if finished || missing {
                         continue;
                     }
                     media_id
@@ -1111,18 +1121,10 @@ impl Store {
         if let (Some(ep), Some(s)) = (&episode, &season) {
             // Ordered list of playable episodes across the work's seasons (main/movie first per season order).
             let seasons = self.season_views(s.work_id)?;
-            let same_kind = |k: &str| matches!(k, "main" | "movie") == matches!(ep.kind.as_str(), "main" | "movie");
-            let flat: Vec<(i64, i64)> = seasons
-                .iter()
-                .flat_map(|sv| sv.episodes.iter())
-                .filter(|e| same_kind(&e.episode.kind) && !e.media.is_empty())
-                .map(|e| (e.episode.id, e.media[0].id))
-                .collect();
-            if let Some(i) = flat.iter().position(|(eid, _)| *eid == ep.id) {
-                if i > 0 {
-                    prev = Some(flat[i - 1].1);
-                }
-                next = flat.get(i + 1).map(|x| x.1);
+            let flat: Vec<&EpisodeView> = seasons.iter().flat_map(|sv| sv.episodes.iter()).filter(|e| is_main(&e.episode) == is_main(ep)).collect();
+            if let Some(i) = flat.iter().position(|e| e.episode.id == ep.id) {
+                prev = flat[..i].iter().rev().find_map(|e| playable(e)).map(|m| m.id);
+                next = flat[i + 1..].iter().find_map(|e| playable(e)).map(|m| m.id);
             }
         }
         let (display_title, display_subtitle) = match (&work, &episode) {

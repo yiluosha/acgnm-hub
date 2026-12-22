@@ -220,3 +220,57 @@ fn searching_a_symbol_finds_only_titles_with_it() {
     assert_eq!(q("\\"), (vec!["100% \\o/".to_string()], 0));
     assert_eq!(q("lucky star").0, ["Lucky★Star"], "without the symbol it is still found");
 }
+
+/// A season with episodes 1..=n, one local file each. Returns (work, season, episodes, media).
+fn series(s: &Store, title: &str, n: i64) -> (i64, i64, Vec<i64>, Vec<i64>) {
+    let w = s.create_work("anime", title).unwrap().id;
+    let se = s.add_season(w, Some(1), "", "tv").unwrap().id;
+    let (mut eps, mut media) = (vec![], vec![]);
+    for i in 1..=n {
+        let e = s.add_episode(se, Some(i as f64), "", "main").unwrap().id;
+        let m = s.get_or_create_media("local", &format!("/{title}/{i}.mkv"), "").unwrap().id;
+        s.attach_media(m, Some(e)).unwrap();
+        eps.push(e);
+        media.push(m);
+    }
+    (w, se, eps, media)
+}
+
+#[test]
+fn a_finished_special_does_not_end_the_series() {
+    let s = store();
+    let (w, _, eps, m) = series(&s, "Show", 3);
+    let sp = s.add_season(w, Some(0), "", "special").unwrap().id;
+    let ova = s.add_episode(sp, Some(1.0), "", "ova").unwrap().id;
+    let mo = s.get_or_create_media("local", "/Show/ova.mkv", "").unwrap().id;
+    s.attach_media(mo, Some(ova)).unwrap();
+    s.set_watched("episode", eps[0], true).unwrap();
+    s.set_watched("episode", ova, true).unwrap();
+    assert_eq!(s.next_up(w).unwrap(), Some(m[1]));
+    assert_eq!(s.continue_watching(5).unwrap()[0].media_id, m[1]);
+}
+
+#[test]
+fn deleted_files_are_never_offered() {
+    let s = store();
+    let (w, _, eps, m) = series(&s, "Show", 4);
+    s.set_watched("episode", eps[0], true).unwrap();
+    s.conn.execute("UPDATE media SET missing=1 WHERE id=?1", [m[1]]).unwrap();
+    assert_eq!(s.next_up(w).unwrap(), Some(m[2]));
+    assert_eq!(s.play_context(m[0]).unwrap().next_media_id, Some(m[2]));
+    assert_eq!(s.play_context(m[2]).unwrap().prev_media_id, Some(m[0]));
+    assert_eq!(s.play_context(m[1]).unwrap().next_media_id, Some(m[2]), "also from the deleted one itself");
+    // Half watched, then deleted.
+    s.save_progress(m[1], 600.0, Some(1440.0)).unwrap();
+    assert_eq!(s.next_up(w).unwrap(), Some(m[2]));
+    assert_eq!(s.continue_watching(5).unwrap()[0].media_id, m[2]);
+    // Another source of the same episode will do.
+    let web = s.get_or_create_media("url", "https://x/2", "").unwrap().id;
+    s.attach_media(web, Some(eps[1])).unwrap();
+    assert_eq!(s.next_up(w).unwrap(), Some(web));
+    // A loose file that is gone.
+    let loose = s.get_or_create_media("local", "/loose.mkv", "").unwrap().id;
+    s.save_progress(loose, 600.0, Some(1440.0)).unwrap();
+    s.conn.execute("UPDATE media SET missing=1 WHERE id=?1", [loose]).unwrap();
+    assert!(s.continue_watching(5).unwrap().iter().all(|c| c.media_id != loose));
+}
