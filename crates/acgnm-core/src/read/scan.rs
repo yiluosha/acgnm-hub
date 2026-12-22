@@ -10,7 +10,7 @@ use super::{ask, epub, links, text, WithStore};
 use crate::library::{episode_label, Store};
 use crate::model::Work;
 use crate::parse::title_key;
-use crate::scan::{skip_entry, NewEpisode, ScanOptions, ScanReport};
+use crate::scan::{skip_entry, NewEpisode, Reach, ScanOptions, ScanReport};
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -60,12 +60,12 @@ pub fn scan_reading_with(store: WithStore, folders: &[ReadFolder], opt: &ScanOpt
     })?;
     let mut seen: HashSet<String> = HashSet::new();
     let mut back: Vec<i64> = vec![];
+    let mut reach = Reach::default();
     for f in folders {
-        if !f.path.is_dir() {
-            rep.errors.push(format!("資料夾不存在或無法讀取：{}", f.path.display()));
+        if !reach.open(&f.path, &mut rep.errors) {
             continue;
         }
-        let units = find(f, &mut rep.errors);
+        let units = find(f, &mut reach, &mut rep.errors);
         // Whether the files next to each other are parts of one work: most of them carry a number.
         let mut parts: HashMap<PathBuf, (usize, usize)> = HashMap::new();
         // Folders that are one novel's: a book in them carries the folder's name, so the ones that don't
@@ -85,6 +85,7 @@ pub fn scan_reading_with(store: WithStore, folders: &[ReadFolder], opt: &ScanOpt
                 }
             }
         }
+        let numbering = if f.kind == "illustration" { Numbering::default() } else { Numbering::of(f, &units, &parts) };
         let mut fresh: Vec<Unit> = vec![];
         for u in units {
             rep.scanned += 1;
@@ -110,8 +111,8 @@ pub fn scan_reading_with(store: WithStore, folders: &[ReadFolder], opt: &ScanOpt
                 let mut r = ScanReport::default();
                 for (u, inside) in batch.iter().zip(looked) {
                     let dir = u.path.parent().unwrap_or(&f.path);
-                    let series = parts.get(dir).is_some_and(|(n, all)| n * 2 >= *all);
-                    let done = inside.and_then(|i| if f.kind == "illustration" { file_picture(s, f, u) } else { file_book(s, f, u, i, series, own.contains(dir), opt) });
+                    let series = is_series(&parts, dir);
+                    let done = inside.and_then(|i| if f.kind == "illustration" { file_picture(s, f, u) } else { file_book(s, f, u, i, series, own.contains(dir), &numbering, opt) });
                     match done {
                         Ok((created, ne)) => {
                             r.added += 1;
@@ -127,12 +128,13 @@ pub fn scan_reading_with(store: WithStore, folders: &[ReadFolder], opt: &ScanOpt
             rep.merge(r);
         }
     }
-    let gone: Vec<i64> = known
+    reach.settle(known.keys(), &mut rep.errors);
+    let away: Vec<&Known> = known
         .iter()
-        .filter(|(uri, k)| !k.missing && !seen.contains(*uri))
-        .filter(|(uri, _)| folders.iter().any(|f| Path::new(uri).starts_with(&f.path)) && !Path::new(uri).exists())
-        .map(|(_, k)| k.id)
+        .filter(|(uri, k)| (!k.missing || opt.clean_missing) && !seen.contains(*uri) && reach.gone(uri))
+        .map(|(_, k)| k)
         .collect();
+    let gone: Vec<i64> = away.iter().filter(|k| !k.missing).map(|k| k.id).collect();
     (rep.restored, rep.missing) = (back.len(), gone.len());
     rep.cleaned = ask(store, |s| {
         let tx = s.conn.unchecked_transaction()?;
@@ -146,7 +148,7 @@ pub fn scan_reading_with(store: WithStore, folders: &[ReadFolder], opt: &ScanOpt
             s.refresh_auto_status(w)?;
         }
         tx.commit()?;
-        Ok(if opt.clean_missing && !gone.is_empty() { s.clean_missing(None)?.1 } else { 0 })
+        Ok(if opt.clean_missing && !gone.is_empty() { s.clean_media(&away.iter().map(|k| k.id).collect::<Vec<_>>())?.1 } else { 0 })
     })?;
     rep.millis = started.elapsed().as_millis();
     Ok(rep)
@@ -183,7 +185,7 @@ fn is_side_image(name: &str) -> bool {
     ["cover", "folder", "poster", "thumb", "封面"].iter().any(|w| n.starts_with(w))
 }
 
-fn find(f: &ReadFolder, errors: &mut Vec<String>) -> Vec<Unit> {
+fn find(f: &ReadFolder, reach: &mut Reach, errors: &mut Vec<String>) -> Vec<Unit> {
     let mut out: Vec<Unit> = vec![];
     // Folder → images directly in it, for everything where a folder counts as one thing.
     let mut picture_dirs: HashMap<PathBuf, (usize, usize)> = HashMap::new();
@@ -198,7 +200,7 @@ fn find(f: &ReadFolder, errors: &mut Vec<String>) -> Vec<Unit> {
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
-                errors.push(e.to_string());
+                reach.fail(&f.path, e, errors);
                 continue;
             }
         };
@@ -242,13 +244,83 @@ fn dirs_of(root: &Path, path: &Path) -> Vec<String> {
     path.strip_prefix(root).ok().and_then(|p| p.parent()).map(|p| p.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect()).unwrap_or_default()
 }
 
+/// Whether most of the files directly in `dir` carry a number.
+fn is_series(parts: &HashMap<PathBuf, (usize, usize)>, dir: &Path) -> bool {
+    parts.get(dir).is_some_and(|(n, all)| n * 2 >= *all)
+}
+
+/// How the books of one folder count, which no single name tells.
+#[derive(Default)]
+struct Numbering {
+    /// Folders of one volume with several numbered files: "第一卷/01.txt", "02.txt" are its chapters.
+    chapters: HashSet<PathBuf>,
+    /// Works whose chapters start again in every volume, by folder and file title.
+    restarts: HashSet<(String, String)>,
+}
+
+impl Numbering {
+    fn of(f: &ReadFolder, units: &[Unit], parts: &HashMap<PathBuf, (usize, usize)>) -> Numbering {
+        let mut out = Numbering::default();
+        let read: Vec<(BookName, Vec<BookName>)> = units.iter().map(|u| (names::parse(&stem(&u.path), true), folders_of(u))).collect();
+        let mut bare: HashMap<&Path, HashSet<u64>> = HashMap::new();
+        for (u, (name, _)) in units.iter().zip(&read).filter(|(_, (n, _))| n.bare) {
+            bare.entry(u.path.parent().unwrap_or(&f.path)).or_default().extend(name.volume.map(f64::to_bits));
+        }
+        out.chapters = bare.into_iter().filter(|(_, n)| n.len() > 1).map(|(d, _)| d.to_path_buf()).collect();
+        let mut volumes: HashMap<((String, String), u64), Option<f64>> = HashMap::new();
+        for (u, (name, folders)) in units.iter().zip(read) {
+            let name = if is_series(parts, u.path.parent().unwrap_or(&f.path)) { name.leading_number() } else { name };
+            let key = Numbering::key(&name, &folders);
+            let (name, volume) = out.apply(u, name, &folders);
+            if let Some(c) = name.chapter {
+                if *volumes.entry((key.clone(), c.to_bits())).or_insert(volume) != volume {
+                    out.restarts.insert(key);
+                }
+            }
+        }
+        out
+    }
+    fn key(name: &BookName, folders: &[BookName]) -> (String, String) {
+        (folders.iter().find(|b| !b.says_nothing()).map(|b| title_key(&b.title)).unwrap_or_default(), title_key(&name.title))
+    }
+    /// The name as the folder it is in reads it, and the volume it belongs to.
+    fn apply(&self, u: &Unit, mut name: BookName, folders: &[BookName]) -> (BookName, Option<f64>) {
+        // Up to the work's own folder; what is above holds several works.
+        let own = folders.iter().position(|b| !b.says_nothing()).map_or(folders.len(), |i| i + 1);
+        let at = folders[..own].iter().position(|b| b.volume.is_some());
+        let folder = at.and_then(|i| folders[i].volume);
+        // "JOJO 第三部/01.cbz" is a volume of that part, not a chapter.
+        if name.bare && at.is_some_and(|i| !names::is_arc(&u.dirs[u.dirs.len() - 1 - i])) {
+            // A single "01" in "第二卷" is all of that volume.
+            let whole = name.volume == folder || name.volume == Some(1.0);
+            if !whole || u.path.parent().is_some_and(|d| self.chapters.contains(d)) {
+                name.chapter = name.volume.take();
+            } else {
+                name.volume = folder;
+            }
+        }
+        let volume = name.volume.or(folder);
+        (name, volume)
+    }
+}
+
+/// Names of the folders a book is in, nearest first.
+fn folders_of(u: &Unit) -> Vec<BookName> {
+    u.dirs.iter().rev().map(|d| names::folder(d)).collect()
+}
+
 type Filed = (Option<i64>, Option<NewEpisode>);
 
-fn file_book(store: &Store, f: &ReadFolder, u: &Unit, inside: Inside, series: bool, own: bool, opt: &ScanOptions) -> Result<Filed> {
+fn file_book(store: &Store, f: &ReadFolder, u: &Unit, inside: Inside, series: bool, own: bool, numbering: &Numbering, opt: &ScanOptions) -> Result<Filed> {
     let kind = f.kind.as_str();
     let format = if kind == "novel" { "text" } else { "pages" };
     let mut name = names::parse(&stem(&u.path), true);
-    let folders: Vec<BookName> = u.dirs.iter().rev().map(|d| names::parse(d, false)).collect();
+    let folders = folders_of(u);
+    // Asked before the title inside the file replaces the one on it.
+    let restarts = {
+        let n = name.clone();
+        numbering.restarts.contains(&Numbering::key(&if series { n.leading_number() } else { n }, &folders))
+    };
     let root = names::parse(&f.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), false);
     // The work's own folder: the nearest one whose name says something. The root itself counts only when
     // the file names don't tell which work they are.
@@ -298,6 +370,7 @@ fn file_book(store: &Store, f: &ReadFolder, u: &Unit, inside: Inside, series: bo
     if series && (folder.is_some() || !root.says_nothing()) {
         name = name.leading_number();
     }
+    let (mut name, volume) = numbering.apply(u, name, &folders);
     // "作品/日文/…"
     let own = own || folders.first().is_some_and(|b| b.lang.is_some() && b.says_nothing());
     let in_folder = folder.filter(|b| {
@@ -367,12 +440,14 @@ fn file_book(store: &Store, f: &ReadFolder, u: &Unit, inside: Inside, series: bo
         (Some(v), None) => ("volume", Some(v)),
         _ => ("book", None),
     };
-    if let (Some(v), Some(_)) = (name.volume, name.chapter) {
+    // Chapter 1 of volume 2 isn't chapter 1 of volume 1: each volume gets a list of its own.
+    let own_list = volume.filter(|_| restarts && name.chapter.is_some());
+    if let (Some(v), Some(_), None) = (name.volume, name.chapter, own_list) {
         if name.part.is_empty() {
             name.part = format!("第 {} 卷", crate::library::fmt_num(v));
         }
     }
-    let season = season(store, work.id, season_kind)?;
+    let season = season(store, work.id, season_kind, own_list)?;
     let lang = lang.unwrap_or("");
     let episode = match find_volume(store, season, number, &name.part, lang)? {
         Some(e) => e,
@@ -403,15 +478,18 @@ fn find_work(store: &Store, kind: &str, title: &str) -> Result<Option<i64>> {
     Ok(store.conn.query_row("SELECT k.work_id FROM work_keys k JOIN works w ON w.id=k.work_id WHERE k.key=?1 AND w.kind=?2 ORDER BY w.id LIMIT 1", params![title_key(title), kind], |r| r.get(0)).optional()?)
 }
 
-fn season(store: &Store, work: i64, kind: &str) -> Result<i64> {
-    if let Some(id) = store.conn.query_row("SELECT id FROM seasons WHERE work_id=?1 AND kind=?2 ORDER BY id LIMIT 1", params![work, kind], |r| r.get(0)).optional()? {
+/// `volume`: the list of that volume's own chapters.
+fn season(store: &Store, work: i64, kind: &str, volume: Option<f64>) -> Result<i64> {
+    let title = volume.map(|v| format!("第 {} 卷", crate::library::fmt_num(v))).unwrap_or_default();
+    let found = "SELECT id FROM seasons WHERE work_id=?1 AND kind=?2 AND (title=?3 OR ?3='' AND title NOT LIKE '第 % 卷') ORDER BY id LIMIT 1";
+    if let Some(id) = store.conn.query_row(found, params![work, kind, title], |r| r.get(0)).optional()? {
         return Ok(id);
     }
-    let s = store.add_season(work, None, "", kind)?;
+    let s = store.add_season(work, None, &title, kind)?;
     let order = match kind {
         "volume" => 0,
         "book" => 1,
-        _ => 2,
+        _ => 2 + volume.unwrap_or(0.0) as i64,
     };
     store.conn.execute("UPDATE seasons SET sort_order=?2 WHERE id=?1", params![s.id, order])?;
     Ok(s.id)

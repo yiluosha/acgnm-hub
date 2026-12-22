@@ -190,6 +190,89 @@ fn novel_versions_share_a_volume() {
 }
 
 #[test]
+fn chapters_that_start_again_in_every_volume() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path().join("小說");
+    let zh = |n: &str| format!("{n}。國境的長長的隧道一穿過，就到了雪國。\n夜空下是白茫茫的一片。");
+    for (v, n) in [("第一卷", 2), ("第二卷", 2)] {
+        for c in &["第一章", "第二章"][..n] {
+            put(&r.join(format!("甲/{v}/{c}.txt")), zh(v).as_bytes());
+        }
+    }
+    put(&r.join("乙/第一卷/01.txt"), zh("1").as_bytes());
+    put(&r.join("乙/第一卷/02.txt"), zh("2").as_bytes());
+    put(&r.join("乙/第二卷/01.txt"), zh("3").as_bytes());
+    put(&r.join("乙/第二卷/02.txt"), zh("4").as_bytes());
+    // One book per volume folder, and chapters that count on.
+    put(&r.join("丙/第一卷/01.txt"), zh("1").as_bytes());
+    put(&r.join("丙/第二卷/01.txt"), zh("2").as_bytes());
+    put(&r.join("丁/第一卷/第一章.txt"), zh("1").as_bytes());
+    put(&r.join("丁/第二卷/第二章.txt"), zh("2").as_bytes());
+    // Volumes in a folder for the whole range or for a part of the story stay volumes.
+    put(&r.join("戊/v01-v02/01.txt"), zh("1").as_bytes());
+    put(&r.join("戊/v01-v02/02.txt"), zh("2").as_bytes());
+    put(&r.join("己 第三部/己 01.txt"), zh("1").as_bytes());
+    put(&r.join("己 第三部/己 02.txt"), zh("2").as_bytes());
+    put(&r.join("庚/上卷/第一章.txt"), zh("1").as_bytes());
+    put(&r.join("庚/下卷/第一章.txt"), zh("2").as_bytes());
+    // The same volume in two languages is still one.
+    put(&r.join("辛/日文/第一卷/第一章.txt"), "これは旅の物語です。\n彼女は歩いていた。".as_bytes());
+    put(&r.join("辛/中文/第一卷/第一章.txt"), zh("1").as_bytes());
+    let s = store();
+    let scan = || scan_reading(&s, &[folder(&r, "novel")], &Default::default()).unwrap();
+    assert_eq!(scan().errors, Vec::<String>::new());
+    let lists = |title: &str| -> Vec<(String, String, usize)> {
+        let id = s.conn.query_row("SELECT id FROM works WHERE title=?1", [title], |r| r.get(0)).unwrap();
+        s.season_views(id)
+            .unwrap()
+            .iter()
+            .flat_map(|sv| sv.episodes.iter().map(|e| (sv.season.title.clone(), crate::library::episode_label(None, &e.episode), e.media.len())))
+            .collect()
+    };
+    let e = |list: &str, n: i32, files: usize| (list.to_string(), format!("第 {n} 集"), files);
+    let both = [e("第 1 卷", 1, 1), e("第 1 卷", 2, 1), e("第 2 卷", 1, 1), e("第 2 卷", 2, 1)];
+    assert_eq!(lists("甲"), both);
+    assert_eq!(lists("乙"), both);
+    assert_eq!(volumes(&s, "丙"), ["volume/1/", "volume/2/"]);
+    assert_eq!(lists("丁"), [e("", 1, 1), e("", 2, 1)]);
+    assert_eq!(volumes(&s, "戊"), ["volume/1/", "volume/2/"]);
+    assert_eq!(volumes(&s, "己"), ["volume/1/", "volume/2/"]);
+    assert_eq!(lists("庚"), [e("第 1 卷", 1, 1), e("第 3 卷", 1, 1)]);
+    assert_eq!(lists("辛"), [e("", 1, 2)]);
+    // A new chapter joins the list of its volume, and reading goes on into the next one.
+    put(&r.join("甲/第一卷/第三章.txt"), zh("3").as_bytes());
+    assert_eq!(scan().added, 1);
+    assert_eq!(lists("甲").iter().filter(|x| x.0 == "第 1 卷").count(), 3);
+    let media = |uri: &str| s.conn.query_row("SELECT id FROM media WHERE uri LIKE ?1", [format!("%甲%{uri}.txt")], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(s.play_context(media("第一卷%第三章")).unwrap().next_media_id, Some(media("第二卷%第一章")));
+}
+
+#[test]
+fn an_offline_folder_says_nothing_about_its_files() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path().join("漫畫");
+    let away = t.path().join("away");
+    zip_of(&r.join("作品/第01巻.cbz"), &[("1.png", picture(8, 8))]);
+    zip_of(&r.join("作品/第02巻.cbz"), &[("1.png", picture(8, 8))]);
+    let s = store();
+    let opt = ScanOptions { clean_missing: true, ..Default::default() };
+    let scan = || scan_reading(&s, &[folder(&r, "comic")], &opt).unwrap();
+    scan();
+    std::fs::rename(&r, &away).unwrap();
+    let rep = scan();
+    assert_eq!((rep.missing, rep.cleaned, rep.errors.len()), (0, 0, 1), "unplugged");
+    std::fs::create_dir(&r).unwrap();
+    let rep = scan();
+    assert_eq!((rep.missing, rep.cleaned, rep.errors.len()), (0, 0, 1), "nothing mounted");
+    assert_eq!(volumes(&s, "作品"), ["volume/1/", "volume/2/"]);
+    std::fs::remove_dir(&r).unwrap();
+    std::fs::rename(&away, &r).unwrap();
+    std::fs::remove_file(r.join("作品/第02巻.cbz")).unwrap();
+    let rep = scan();
+    assert_eq!((rep.missing, rep.cleaned), (1, 1), "really deleted");
+}
+
+#[test]
 fn versions_filed_apart_can_be_joined() {
     let t = tempfile::tempdir().unwrap();
     let r = t.path().join("books");

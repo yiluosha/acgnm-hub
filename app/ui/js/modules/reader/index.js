@@ -562,7 +562,7 @@ function volumes(content) {
   if (!R.work) return void content.append(h('div.muted', { style: { padding: '10px' } }, '載入中…'));
   for (const s of R.work.seasons) {
     if (!s.episodes.length) continue;
-    content.append(h('div.rd-sec', { volume: '單行本', chapter: '單話', book: '書' }[s.season.kind] || s.season.title || ''));
+    content.append(h('div.rd-sec', s.season.title || { volume: '單行本', chapter: '單話', book: '書' }[s.season.kind] || ''));
     for (const e of s.episodes) {
       const m = e.media.find((x) => x.source === 'local' && !x.missing);
       const cur = e.media.some((x) => x.id === R.ctx.media.id);

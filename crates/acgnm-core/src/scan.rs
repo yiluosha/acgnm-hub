@@ -1,9 +1,9 @@
 //! Library folder scanner: walks folders, parses filenames and files new videos into works/seasons/episodes.
 
 use crate::library::{episode_label, Store};
-use crate::parse::{is_video_ext, parse_filename, parse_folder_title};
+use crate::parse::{folder_season, is_extras_folder, is_generic_folder, is_video_ext, parse_filename, parse_folder_title};
 use anyhow::Result;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -83,6 +83,47 @@ pub(crate) fn skip_entry(e: &walkdir::DirEntry) -> bool {
     false
 }
 
+/// Which parts of the folders could really be looked at. A file counts as deleted only when the folder that
+/// held it was there: an unplugged drive or a sleeping NAS says nothing about its files.
+#[derive(Default)]
+pub(crate) struct Reach {
+    roots: Vec<PathBuf>,
+    failed: Vec<PathBuf>,
+}
+
+impl Reach {
+    /// Whether `root` can be walked.
+    pub(crate) fn open(&mut self, root: &Path, errors: &mut Vec<String>) -> bool {
+        let ok = root.is_dir();
+        if ok {
+            self.roots.push(root.to_path_buf());
+        } else {
+            errors.push(format!("資料夾不存在或無法讀取：{}", root.display()));
+        }
+        ok
+    }
+    /// Something under `root` couldn't be listed.
+    pub(crate) fn fail(&mut self, root: &Path, e: walkdir::Error, errors: &mut Vec<String>) {
+        self.failed.push(e.path().unwrap_or(root).to_path_buf());
+        errors.push(e.to_string());
+    }
+    /// Once the walk is over: leave out the roots that went away meanwhile, and the empty ones that had files
+    /// before, which is what a mount point looks like while nothing is mounted.
+    pub(crate) fn settle<'a>(&mut self, known: impl Iterator<Item = &'a String> + Clone, errors: &mut Vec<String>) {
+        self.roots.retain(|r| {
+            let there = std::fs::read_dir(r).is_ok_and(|mut d| d.next().is_some());
+            if !there && known.clone().any(|uri| Path::new(uri).starts_with(r)) {
+                errors.push(format!("資料夾是空的或讀不到，裡面的檔案先不標成已刪除：{}", r.display()));
+            }
+            there
+        });
+    }
+    pub(crate) fn gone(&self, uri: &str) -> bool {
+        let p = Path::new(uri);
+        self.roots.iter().any(|r| p.starts_with(r)) && !self.failed.iter().any(|f| p.starts_with(f)) && matches!(p.try_exists(), Ok(false))
+    }
+}
+
 /// Scan `roots`. `mark_new` flags created episodes as new (used by the auto-update tracker, not by first import).
 pub fn scan_folders(store: &Store, roots: &[PathBuf], mark_new: bool) -> Result<ScanReport> {
     scan_with(store, roots, &ScanOptions { mark_new, ..Default::default() })
@@ -112,9 +153,9 @@ pub fn scan_with(store: &Store, roots: &[PathBuf], opt: &ScanOptions) -> Result<
         rows.collect::<rusqlite::Result<_>>()?
     };
     let tx = store.conn.unchecked_transaction()?;
+    let mut reach = Reach::default();
     for root in roots {
-        if !root.is_dir() {
-            rep.errors.push(format!("資料夾不存在或無法讀取：{}", root.display()));
+        if !reach.open(root, &mut rep.errors) {
             continue;
         }
         // Files before sub-folders, then by name, so a folder's own releases name the work.
@@ -127,7 +168,7 @@ pub fn scan_with(store: &Store, roots: &[PathBuf], opt: &ScanOptions) -> Result<
             let entry = match entry {
                 Ok(e) => e,
                 Err(e) => {
-                    rep.errors.push(e.to_string());
+                    reach.fail(root, e, &mut rep.errors);
                     continue;
                 }
             };
@@ -170,14 +211,15 @@ pub fn scan_with(store: &Store, roots: &[PathBuf], opt: &ScanOptions) -> Result<
             }
         }
     }
-    // Known files under the roots that the walk didn't meet. `exists()` double-checks, so a folder that
-    // couldn't be listed this time (permissions, drive asleep) doesn't mark its files missing.
-    for (uri, k) in &known {
-        if k.missing || seen.contains(uri) {
+    // Known files under the roots that the walk didn't meet.
+    reach.settle(known.keys(), &mut rep.errors);
+    let mut gone: Vec<i64> = vec![];
+    for (uri, k) in known.iter().filter(|(uri, _)| !seen.contains(*uri)) {
+        if (k.missing && !opt.clean_missing) || !reach.gone(uri) {
             continue;
         }
-        let p = Path::new(uri);
-        if roots.iter().any(|r| p.starts_with(r)) && !p.exists() {
+        gone.push(k.id);
+        if !k.missing {
             store.conn.execute("UPDATE media SET missing=1 WHERE id=?1", [k.id])?;
             rep.missing += 1;
         }
@@ -190,10 +232,39 @@ pub fn scan_with(store: &Store, roots: &[PathBuf], opt: &ScanOptions) -> Result<
     }
     tx.commit()?;
     if opt.clean_missing && rep.missing > 0 {
-        rep.cleaned = store.clean_missing(None)?.1;
+        rep.cleaned = store.clean_media(&gone)?.1;
     }
     rep.millis = started.elapsed().as_millis();
     Ok(rep)
+}
+
+/// The show a file belongs to by its name. The comic or novel of the same name is another work.
+fn find_work(store: &Store, title: &str) -> Result<Option<i64>> {
+    Ok(store
+        .conn
+        .query_row(
+            "SELECT k.work_id FROM work_keys k JOIN works w ON w.id=k.work_id
+             WHERE k.key=?1 AND w.kind NOT IN ('comic','novel','illustration') ORDER BY w.kind IN ('anime','movie') DESC, w.id LIMIT 1",
+            [crate::parse::title_key(title)],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// What the scanned folder itself is called, for when it is one show's own folder ("Frieren", "Frieren/Season 1").
+fn root_names(root: &Path) -> Vec<String> {
+    let mut out = vec![];
+    for name in root.ancestors().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()) {
+        if is_generic_folder(&name) {
+            break;
+        }
+        let part = folder_season(&name).is_some() || is_extras_folder(&name);
+        out.push(name);
+        if !part {
+            break;
+        }
+    }
+    out
 }
 
 type Filed = (Option<i64>, Option<NewEpisode>);
@@ -208,7 +279,13 @@ fn file_one(store: &Store, root: &Path, path: &Path, opt: &ScanOptions) -> Resul
         .map(|p| p.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect())
         .unwrap_or_default();
     let hint: Vec<&str> = dirs.iter().rev().map(|s| s.as_str()).collect();
-    let parsed = parse_filename(&file_name, &hint);
+    let mut parsed = parse_filename(&file_name, &hint);
+    // "Frieren/01.mkv" with Frieren itself added: only the folder says which show it is.
+    let own = root_names(root);
+    let with_root = parse_filename(&file_name, &hint.iter().copied().chain(own.iter().map(|s| s.as_str())).collect::<Vec<_>>());
+    if with_root.title != parsed.title {
+        parsed = with_root;
+    }
     let top_folder_title = dirs.first().map(|d| parse_folder_title(d)).filter(|t| !t.is_empty());
 
     let mut candidates: Vec<String> = vec![];
@@ -231,7 +308,7 @@ fn file_one(store: &Store, root: &Path, path: &Path, opt: &ScanOptions) -> Resul
     }
     let mut work_id = None;
     for c in &candidates {
-        if let Some(w) = store.find_work_by_title(c)? {
+        if let Some(w) = find_work(store, c)? {
             work_id = Some(w);
             break;
         }
@@ -413,6 +490,126 @@ mod tests {
         assert_eq!(crate::api::dispatch(&s, "media.unhide", &Default::default()).unwrap().unwrap(), 1);
         assert_eq!(scan(), 1);
         assert_eq!(s.list_works(&Default::default()).unwrap().len(), 2);
+    }
+
+    fn titles(s: &Store) -> Vec<(String, String)> {
+        let mut v: Vec<_> = s.list_works(&Default::default()).unwrap().into_iter().map(|w| (w.kind, w.title)).collect();
+        v.sort();
+        v
+    }
+    /// "season/kind/number × files" of every episode of the only work with this title and kind.
+    fn episodes(s: &Store, kind: &str, title: &str) -> Vec<String> {
+        let id = s.conn.query_row("SELECT id FROM works WHERE kind=?1 AND title=?2", [kind, title], |r| r.get(0)).unwrap();
+        let views = s.season_views(id).unwrap();
+        views
+            .iter()
+            .flat_map(|sv| sv.episodes.iter().map(|e| format!("{}/{}/{}×{}", sv.season.number, e.episode.kind, e.episode.number.map(crate::library::fmt_num).unwrap_or_default(), e.media.len())))
+            .collect()
+    }
+
+    #[test]
+    fn offline_folders_keep_their_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (usb, disk, away) = (dir.path().join("usb"), dir.path().join("disk"), dir.path().join("away"));
+        touch(&usb.join("Show - 01.mkv"));
+        touch(&usb.join("Show - 02.mkv"));
+        touch(&disk.join("Other - 01.mkv"));
+        touch(&disk.join("Other - 02.mkv"));
+        let store = Store::new(db::open_memory().unwrap());
+        let opt = ScanOptions { clean_missing: true, ..Default::default() };
+        let scan = || scan_with(&store, &[usb.clone(), disk.clone()], &opt).unwrap();
+        scan();
+        // Marked by an older version while the drive was away.
+        store.conn.execute("UPDATE media SET missing=1 WHERE uri LIKE '%Show - 02%'", []).unwrap();
+        std::fs::rename(&usb, &away).unwrap();
+        std::fs::remove_file(disk.join("Other - 02.mkv")).unwrap();
+        let rep = scan();
+        assert_eq!((rep.missing, rep.cleaned, rep.errors.len()), (1, 1, 1), "only the deleted file: {rep:?}");
+        std::fs::create_dir(&usb).unwrap();
+        let rep = scan();
+        assert_eq!((rep.missing, rep.cleaned, rep.errors.len()), (0, 0, 1), "an empty mount point: {rep:?}");
+        assert_eq!(episodes(&store, "anime", "Show"), ["1/main/1×1", "1/main/2×1"]);
+        std::fs::remove_dir(&usb).unwrap();
+        std::fs::rename(&away, &usb).unwrap();
+        let rep = scan();
+        assert_eq!((rep.added, rep.missing, rep.restored, rep.errors.len()), (0, 0, 1, 0), "{rep:?}");
+    }
+
+    #[test]
+    fn unreadable_subfolder_keeps_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (r, target) = (dir.path().join("lib"), dir.path().join("nas"));
+        touch(&r.join("Here - 01.mkv"));
+        touch(&target.join("There - 01.mkv"));
+        let link = r.join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&target).output().unwrap().status.success());
+        let store = Store::new(db::open_memory().unwrap());
+        assert_eq!(scan_folders(&store, &[r.clone()], false).unwrap().added, 2);
+        std::fs::rename(&target, dir.path().join("away")).unwrap();
+        let rep = scan_folders(&store, &[r.clone()], false).unwrap();
+        assert_eq!((rep.missing, rep.errors.len()), (0, 1), "{rep:?}");
+    }
+
+    #[test]
+    fn a_comic_of_the_same_name_is_another_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(db::open_memory().unwrap());
+        let comic = store.create_work("comic", "Frieren").unwrap();
+        let vol = store.add_season(comic.id, None, "", "volume").unwrap();
+        store.add_episode(vol.id, Some(1.0), "", "main").unwrap();
+        touch(&dir.path().join("Frieren - 01.mkv"));
+        scan_folders(&store, &[dir.path().to_path_buf()], false).unwrap();
+        assert_eq!(titles(&store), [("anime".into(), "Frieren".into()), ("comic".into(), "Frieren".into())]);
+        assert_eq!(episodes(&store, "comic", "Frieren"), ["1/main/1×0"]);
+        assert_eq!(episodes(&store, "anime", "Frieren"), ["1/main/1×1"]);
+    }
+
+    #[test]
+    fn a_shows_own_folder_names_it() {
+        let scan = |root: &str, files: &[&str]| {
+            let dir = tempfile::tempdir().unwrap();
+            let r = dir.path().join(root);
+            files.iter().for_each(|f| touch(&r.join(f)));
+            let store = Store::new(db::open_memory().unwrap());
+            scan_folders(&store, &[r], false).unwrap();
+            store
+        };
+        let anime = |t: &str| ("anime".to_string(), t.to_string());
+        let s = scan("Frieren", &["01.mkv", "EP02.mkv", "第03話 人を殺す魔法.mkv", "#04.mkv", "NCOP1.mkv", "Season 2/01.mkv", "SP/01.mkv"]);
+        assert_eq!(titles(&s), [anime("Frieren")]);
+        assert_eq!(episodes(&s, "anime", "Frieren"), ["1/main/1×1", "1/main/2×1", "1/main/3×1", "1/main/4×1", "2/main/1×1", "0/sp/1×1", "0/op/1×1"]);
+        let s = scan("Frieren/Season 2", &["01.mkv", "02.mkv"]);
+        assert_eq!(episodes(&s, "anime", "Frieren"), ["2/main/1×1", "2/main/2×1"]);
+        let s = scan("[VCB-Studio] Frieren 第二季 [Ma10p_1080p]", &["01.mkv"]);
+        assert_eq!(episodes(&s, "anime", "Frieren"), ["2/main/1×1"]);
+        // A shelf's name is no show's, and a name that says which show it is wins.
+        assert_eq!(titles(&scan("Anime", &["01.mkv", "Frieren - 01.mkv"])), [anime("01"), anime("Frieren")]);
+        assert_eq!(titles(&scan("Downloads", &["第05話 葬送的芙莉蓮.mkv"])), [anime("葬送的芙莉蓮")]);
+        assert_eq!(titles(&scan("My shelf", &["Frieren - 01.mkv", "Bocchi/01.mkv"])), [anime("Bocchi"), anime("Frieren")]);
+    }
+
+    #[test]
+    fn title_words_and_episode_titles_keep_one_work() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in [
+            "Trailer Park Boys S01E01.mkv",
+            "Trailer Park Boys S02E01.mkv",
+            "葬送的芙莉蓮 第01話 冒険の終わり.mp4",
+            "葬送的芙莉蓮 第02話 別に魔法じゃなくたって.mp4",
+            "Yuru Camp #01.mkv",
+            "Yuru Camp #02.mkv",
+        ] {
+            touch(&dir.path().join(f));
+        }
+        let store = Store::new(db::open_memory().unwrap());
+        scan_folders(&store, &[dir.path().to_path_buf()], false).unwrap();
+        assert_eq!(titles(&store).len(), 3);
+        assert_eq!(episodes(&store, "anime", "Trailer Park Boys"), ["1/main/1×1", "2/main/1×1"]);
+        assert_eq!(episodes(&store, "anime", "葬送的芙莉蓮"), ["1/main/1×1", "1/main/2×1"]);
+        assert_eq!(episodes(&store, "anime", "Yuru Camp"), ["1/main/1×1", "1/main/2×1"]);
     }
 
     /// A new file must be found even when the folder's timestamp didn't move (Windows can report the
