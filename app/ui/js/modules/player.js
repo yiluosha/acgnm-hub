@@ -499,9 +499,8 @@ function renderPop() {
     box.append(h('h4', type === 'sub' ? '字幕' : '音軌'));
     if (type === 'sub') box.append(h('button.opt' + (cur === false || cur === 'no' ? '.active' : ''), { onclick: () => set('sid', 'no') }, '關閉'));
     for (const t of tracks) {
-      const label = t.title || (type === 'sub' ? `字幕 ${t.id}` : `音軌 ${t.id}`);
       box.append(h('button.opt' + (t.selected ? '.active' : ''), { onclick: () => set(type === 'sub' ? 'sid' : 'aid', t.id) },
-        h('span', label), h('span.lang', [t.lang, t.codec, t.external ? '外掛' : '', t.channels ? t.channels + 'ch' : ''].filter(Boolean).join(' · '))));
+        h('span', trackName(t)), h('span.lang', [t.lang, t.codec, t.external ? '外掛' : '', t.channels ? t.channels + 'ch' : ''].filter(Boolean).join(' · '))));
     }
     if (!tracks.length) box.append(h('div.opt', { style: { opacity: .6 } }, type === 'sub' ? '沒有字幕軌' : '沒有音軌'));
     if (type === 'sub') {
@@ -518,6 +517,23 @@ function delayRow(label, prop, step, digits) {
   el.popSync = () => { const v = Math.round((S.props[prop] || 0) * 1000) / 1000 || 0; num.textContent = (v >= 0 ? '+' : '') + v.toFixed(digits) + 's'; };
   el.popSync();
   return h('div.nudge', label, h('span.spacer'), h('button', { onclick: () => cmd('add', prop, -step) }, '−'), num, h('button', { onclick: () => cmd('add', prop, step) }, '+'));
+}
+const trackName = (t) => t.title || (t.type === 'sub' ? `字幕 ${t.id}` : `音軌 ${t.id}`);
+/** Next subtitle (關閉 comes after the last) or next audio track (never none). */
+function cycleTrack(type) {
+  const [prop, what] = type === 'sub' ? ['sid', '字幕'] : ['aid', '音軌'];
+  const tracks = (S.props['track-list'] || []).filter((t) => t.type === type && !(type === 'sub' && t.id === S.props['secondary-sid']));
+  let text = `沒有${what}軌`;
+  if (tracks.length) {
+    const i = tracks.findIndex((t) => t.id === S.props[prop]) + 1; // 0 when off
+    const t = tracks[i] || (type === 'audio' ? tracks[0] : null);
+    set(prop, t ? t.id : 'no');
+    S.props[prop] = t ? t.id : false; // for the next press, before mpv answers
+    text = t ? `${what}：${trackName(t)}${t.lang && t.lang !== t.title ? `（${t.lang}）` : ''}` : '字幕：關閉';
+    if (type === 'audio' && tracks.length === 1) text += ' · 只有這一條';
+  }
+  osd(text);
+  if (!S.embedded) cmd('show-text', text); // pressed in mpv's own window
 }
 
 function moreMenu(anchor) {
@@ -669,9 +685,9 @@ function registerKeys() {
   K('chapterNext', () => cmd('add', 'chapter', 1));
   K('chapterPrev', () => cmd('add', 'chapter', -1));
   K('skip', doSkip);
-  K('subCycle', () => { cmd('cycle', 'sub'); osd('切換字幕'); });
+  K('subCycle', () => cycleTrack('sub'));
   K('subToggle', () => { cmd('cycle', 'sub-visibility'); osd('字幕顯示切換'); });
-  K('audioCycle', () => { cmd('cycle', 'audio'); osd('切換音軌'); });
+  K('audioCycle', () => cycleTrack('audio'));
   K('subDelayMinus', () => { cmd('add', 'sub-delay', -0.1); osd('字幕 −0.1 秒'); });
   K('subDelayPlus', () => { cmd('add', 'sub-delay', 0.1); osd('字幕 +0.1 秒'); });
   K('abLoop', () => { cmd('ab-loop'); osd('A-B 循環'); });
