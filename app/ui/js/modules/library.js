@@ -112,14 +112,13 @@ async function newWork() {
 let scanning = null; // the scan that is running, whatever started it
 export async function rescan() {
   if (scanning) return void toast('正在掃描，完成後會通知你。');
-  const from = router.current?.name;
   scanning = working('正在掃描資料夾…', () => call('library.scan', { markNew: true }));
   const r = await scanning;
   scanning = null;
   if (!r) return;
   toast(`掃描完成（${(r.millis / 1000).toFixed(1)} 秒）：新增 ${r.added} 個檔案${r.newEpisodes.length ? `，其中 ${r.newEpisodes.length} 個是新的集數或卷` : ''}${r.missing ? `，${r.missing} 個檔案已不在原位置` : ''}${r.restored ? `，${r.restored} 個檔案回來了` : ''}${r.errors.length ? `；${r.errors.length} 個讀不出來` : ''}`);
   if (r.errors.length) toastErr(r.errors.slice(0, 3).join('\n'));
-  if (router.current?.name === from || !inUse()) router.refresh();
+  if (router.current?.name === 'library' || !inUse()) router.refresh(); // elsewhere a refresh could wipe unsent text
 }
 /** Stays busy for the whole scan, also on a page opened after it began. */
 export function scanButton(tag, html) {
