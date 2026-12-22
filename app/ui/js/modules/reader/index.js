@@ -55,6 +55,19 @@ const fetchBook = (id) => {
   return ahead.get(id);
 };
 
+const openLink = (id, url) => (inTauri ? call('player.play', { mediaId: id }) : call('system.openUrl', { url })).catch(toastErr);
+/** The next or previous volume. It may be a saved official page, which opens as it does from the work's page. */
+let asked = 0;
+async function openStep(id, auto = false) {
+  const my = ++asked, book = R.token;
+  const m = await call('player.context', { mediaId: id }).then((c) => c.media, () => null); // openBook says what is wrong
+  if (my !== asked || book !== R.token) return;
+  if (m?.source !== 'web') return openBook(id);
+  if (auto) return void clear(el.card).append(endCard()); // a web page doesn't open by itself
+  hideCard();
+  openLink(id, m.uri);
+}
+
 export async function openBook(mediaId, { at, share, fromEnd = false } = {}) {
   const my = ++R.token;
   flush();
@@ -174,8 +187,8 @@ function atEnd() {
   R.finished = true;
   flush();
   if (R.queue) return n ? openBook(n, { at: 0 }) : osd('最後一張了');
-  if (n && app.settings['reader.autoNext']) return openBook(n);
-  if (el.card.firstChild) { if (n) openBook(n); return; }
+  if (el.card.firstChild) { if (n) openStep(n); return; }
+  if (n && app.settings['reader.autoNext']) return openStep(n, true);
   clear(el.card).append(endCard());
 }
 const hideCard = () => clear(el.card);
@@ -186,7 +199,7 @@ function endCard(inline = false) {
     h('div.k', '看完了'), h('div.t', unit()),
     h('div.muted', '這一卷的評分'), rating({ type: R.ctx.targetType, id: R.ctx.targetId, value: R.ctx.score, onChange: (v) => { R.ctx.score = v; } }),
     h('div.row.wrap', { style: { marginTop: '8px' } },
-      next ? h('button.btn.primary', { onclick: () => openBook(next), html: icon('play') + '接著看下一個' }) : null,
+      next ? h('button.btn.primary', { onclick: () => openStep(next), html: icon('play') + '接著看下一個' }) : null,
       h('button.btn', { onclick: () => { hideCard(); toggleSide('comments', true); }, html: icon('comment') + '留言' }),
       h('button.btn', { onclick: close }, '回到作品頁')));
 }
@@ -265,7 +278,7 @@ function build() {
   bus.on('settings', () => R.open && el.root.classList.toggle('bars-fixed', fixed()));
 }
 
-const go = (d) => { const id = step(d); if (id) openBook(id); else osd(d > 0 ? '沒有下一個了' : '沒有上一個了'); };
+const go = (d) => { const id = step(d); if (id) R.queue ? openBook(id) : openStep(id); else osd(d > 0 ? '沒有下一個了' : '沒有上一個了'); };
 const LANG = { ja: '日', 'zh-Hant': '中', 'zh-Hans': '简', zh: '中', en: '英' };
 const langName = (l) => ({ ja: '日文', 'zh-Hant': '繁體中文', 'zh-Hans': '簡體中文', zh: '中文', en: '英文' })[l] || '未標示';
 
@@ -580,7 +593,7 @@ function talk(content) {
   const c = R.ctx, w = c.work;
   content.append(h('div.rate-box', h('div.muted', { style: { fontSize: '12px', marginBottom: '6px' } }, R.kind === 'illustration' ? '這張的評分' : '這一卷的評分'),
     rating({ type: c.targetType, id: c.targetId, value: c.score, onChange: (v) => { c.score = v; } })));
-  if (R.book.links?.length) content.append(h('div.row.wrap', { style: { marginBottom: '14px' } }, R.book.links.map((l) => h('button.btn.sm', { onclick: () => (inTauri ? call('player.play', { mediaId: l.id }) : call('system.openUrl', { url: l.url })).catch(toastErr), html: icon('globe') + l.site }))));
+  if (R.book.links?.length) content.append(h('div.row.wrap', { style: { marginBottom: '14px' } }, R.book.links.map((l) => h('button.btn.sm', { onclick: () => openLink(l.id, l.url), html: icon('globe') + l.site }))));
   const scopes = [{ type: c.targetType, id: c.targetId, label: R.kind === 'illustration' ? '這張' : '這一卷' }];
   if (w && R.kind !== 'illustration') scopes.push({ type: 'work', id: w.id, label: '整部作品', children: true });
   content.append(comments({ type: c.targetType, id: c.targetId, scopes, compact: true,
