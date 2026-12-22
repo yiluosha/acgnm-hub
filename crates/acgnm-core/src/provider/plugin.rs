@@ -57,10 +57,20 @@ impl PluginProvider {
         self.manifest.capabilities.iter().any(|c| c == cap)
     }
 
+    /// The program to run: a file in the plugin folder first (the system only searches PATH), then PATH.
+    fn program(&self) -> PathBuf {
+        let name = &self.manifest.command[0];
+        let own = self.dir.join(name);
+        [own.clone(), self.dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))].into_iter().find(|p| p.is_file()).unwrap_or_else(|| PathBuf::from(name))
+    }
+
     pub fn call(&self, method: &str, params: Value) -> Result<Value> {
-        let mut cmd = quiet_command(&self.manifest.command[0]);
+        let mut cmd = quiet_command(self.program());
         cmd.args(&self.manifest.command[1..])
             .current_dir(&self.dir)
+            // Both ends of the protocol are UTF-8; Python on Windows would use the system code page.
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -100,14 +110,24 @@ impl Provider for PluginProvider {
         Ok(serde_json::from_value(self.call("resolve", json!({ "url": url }))?)?)
     }
     fn list(&self, url: &str) -> Result<Vec<RemoteItem>> {
-        Ok(serde_json::from_value(self.call("list", json!({ "url": url }))?)?)
+        let mut items: Vec<RemoteItem> = serde_json::from_value(self.call("list", json!({ "url": url }))?)?;
+        for i in items.iter_mut().filter(|i| i.episode.is_none()) {
+            let parsed = crate::parse::parse_filename(&i.title, &[]);
+            i.episode = parsed.episode;
+            i.season = i.season.or(parsed.season);
+        }
+        Ok(items)
     }
     fn search(&self, query: &str) -> Result<Vec<RemoteItem>> {
         Ok(serde_json::from_value(self.call("search", json!({ "query": query }))?)?)
     }
     fn download(&self, item: &RemoteItem, dir: &Path) -> Result<PathBuf> {
         let v = self.call("download", json!({ "item": item, "dir": dir }))?;
-        Ok(PathBuf::from(v.as_str().ok_or_else(|| anyhow!("plugin 沒有回傳檔案路徑"))?))
+        let path = self.dir.join(v.as_str().ok_or_else(|| anyhow!("plugin 沒有回傳檔案路徑"))?);
+        if !path.is_file() {
+            bail!("下載完成但找不到檔案：{}", path.display());
+        }
+        Ok(path)
     }
 }
 
@@ -133,5 +153,27 @@ mod tests {
         let r = p.resolve("https://example.org/watch/1").unwrap();
         assert_eq!(r.headers[0].0, "Referer");
         assert!(p.download(&items[0], Path::new("/tmp")).is_err());
+        // Text outside the Windows code page survives both directions.
+        assert_eq!(p.search("葬送 第 5 集 한국 🎬").unwrap()[0].title, "Result for 葬送 第 5 集 한국 🎬");
+        // Also from a plugin that knows nothing about encodings. (Echoing the query would hide two wrong conversions.)
+        let plain = r#"import json; print(json.dumps({"result":[{"title":"\u7b2c 5 \u96c6 \U0001f3ac"}]}, ensure_ascii=False))"#;
+        p.manifest.command = vec![python.into(), "-c".into(), plain.into()];
+        assert_eq!(p.search("x").unwrap()[0].title, "第 5 集 🎬");
+    }
+
+    #[test]
+    fn program_in_the_plugin_folder() {
+        let dir = std::env::temp_dir().join(format!("acgnm-plugin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("reply.json"), r#"{"result":[{"guid":"1","title":"Show S2 - 05"}]}"#).unwrap();
+        let name = if cfg!(windows) { "mysite.cmd" } else { "mysite.sh" };
+        std::fs::write(dir.join(name), if cfg!(windows) { "@type reply.json\r\n" } else { "#!/bin/sh\ncat reply.json\n" }).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(dir.join(name), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let manifest = PluginManifest { id: "mysite".into(), name: "My Site".into(), command: vec![name.into()], handles: vec![], capabilities: vec!["list".into()], note: String::new() };
+        let p = PluginProvider { manifest, dir: dir.clone(), patterns: vec![] };
+        let items = p.list("https://mysite.tv/").unwrap();
+        assert_eq!((items[0].season, items[0].episode), (Some(2), Some(5.0)), "read from the title when the plugin leaves it out");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

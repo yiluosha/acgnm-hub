@@ -16,6 +16,8 @@ RemoteItem: {"guid": str (stable id), "title": str, "url": str, "downloadUrl": s
              "episode": float|null, "season": int|null, "published": unix_seconds|null,
              "duration": seconds|null, "thumbnail": str|null}
 
+Both lines are UTF-8. Print nothing else that starts with "{" to stdout; use stderr for debugging.
+
 Only use sources you're allowed to use. Don't circumvent DRM, paywalls or ads.
 """
 import json
@@ -45,15 +47,18 @@ METHODS = {"resolve": resolve, "list": list_items, "search": search}
 
 
 def main():
-    req = json.loads(sys.stdin.readline() or "{}")
-    fn = METHODS.get(req.get("method"))
+    # Python on Windows would use the system code page here, which garbles or rejects most titles.
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
     try:
+        req = json.loads(sys.stdin.readline() or "{}")
+        fn = METHODS.get(req.get("method"))
         if fn is None:
             raise ValueError(f"unsupported method {req.get('method')}")
         out = {"result": fn(req.get("params") or {})}
     except Exception as e:  # report errors to the app instead of crashing
         out = {"error": str(e)}
-    sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
+    print(json.dumps(out))  # non-ASCII text goes out as \uXXXX, which is safe in any encoding
 
 
 if __name__ == "__main__":
