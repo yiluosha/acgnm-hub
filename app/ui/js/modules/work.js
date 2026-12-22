@@ -8,7 +8,7 @@ import { playMedia } from './player.js';
 import { subscriptionDialog } from './tracker.js';
 import { addLinkDialog, siteOf } from './shelf.js';
 
-let currentSeason = new Map(); // workId -> season index
+let currentSeason = new Map(); // workId -> season id
 
 export async function renderWork(page, { id }) {
   const d = await call('works.get', { id });
@@ -187,12 +187,12 @@ function seekFromComment(d, t, c) {
 function renderSeasons(root, d) {
   clear(root);
   const w = d.work;
-  const idx = Math.min(currentSeason.get(w.id) ?? 0, Math.max(0, d.seasons.length - 1));
+  const idx = Math.max(0, d.seasons.findIndex((s) => s.season.id === currentSeason.get(w.id)));
   const reading = isReading(w.kind);
-  const tabs = h('div.season-tabs', d.seasons.map((s, i) => h('button' + (i === idx ? '.active' : ''), { onclick: () => { currentSeason.set(w.id, i); renderSeasons(root, d); } },
+  const tabs = h('div.season-tabs', d.seasons.map((s, i) => h('button' + (i === idx ? '.active' : ''), { onclick: () => { currentSeason.set(w.id, s.season.id); renderSeasons(root, d); } },
     seasonTitle(s.season), h('span.cnt', s.episodes.length))));
   root.append(h('div.section-head', h('h2', w.kind === 'illustration' ? '圖與連結' : reading ? '卷與話' : '集數'), h('span.spacer'),
-    !can('seasons.add') ? null : reading ? [h('button.btn.sm', { onclick: () => addBook(w, d), html: icon('plus') + '加入檔案' }), h('button.btn.sm', { onclick: () => addLinkDialog({ workId: w.id, kind: w.kind }), html: icon('link') + '加入連結' })] : h('button.btn.sm', { onclick: async () => { const s = await call('seasons.add', { workId: w.id }); currentSeason.set(w.id, d.seasons.length); router.refresh(); }, html: icon('plus') + '新增季' })));
+    !can('seasons.add') ? null : reading ? [h('button.btn.sm', { onclick: () => addBook(w, d), html: icon('plus') + '加入檔案' }), h('button.btn.sm', { onclick: () => addLinkDialog({ workId: w.id, kind: w.kind }), html: icon('link') + '加入連結' })] : h('button.btn.sm', { onclick: async () => { const s = await call('seasons.add', { workId: w.id }); currentSeason.set(w.id, s.id); router.refresh(); }, html: icon('plus') + '新增季' })));
   if (!d.seasons.length) {
     root.append(h('div.muted', !can('seasons.add') ? '這裡還沒有東西。' : reading ? '還沒有檔案。把放檔案的資料夾加進作品庫，或在這裡加入單一檔案、官方頁連結。' : '還沒有集數。掃描資料夾、加入追蹤來源，或手動新增一季。'));
     return;
