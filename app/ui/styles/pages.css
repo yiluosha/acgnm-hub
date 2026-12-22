@@ -21,6 +21,8 @@
 /* the sidebar already says which kind; where it is too narrow for all of them, this row stays */
 .kinds.chosen { display: none; }
 @media (max-width: 640px) { .touch .kinds.chosen { display: flex; overflow-x: auto; max-width: 100%; } .touch .nav-item[data-key^="library"]:not([data-key="library"]), .touch .nav-item[data-key="creators"] { display: none; } }
+.results-area { transition: opacity .15s; }
+.results-area.waiting { opacity: .45; transition-delay: .2s; } /* quick answers don't flicker */
 .tag-filter { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 20px; }
 .list-view { display: flex; flex-direction: column; gap: 2px; }
 .list-row { display: grid; grid-template-columns: 44px 1fr 110px 90px 80px; gap: 14px; align-items: center; padding: 8px 10px; border-radius: 10px; cursor: pointer; }

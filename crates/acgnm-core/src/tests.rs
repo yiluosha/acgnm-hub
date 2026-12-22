@@ -56,6 +56,20 @@ fn tags_lifecycle() {
 }
 
 #[test]
+fn favourites_filter() {
+    let s = store();
+    let w = s.create_work("anime", "A").unwrap();
+    s.create_work("comic", "B").unwrap();
+    s.update_work(w.id, &WorkPatch { favorite: Some(true), ..Default::default() }).unwrap();
+    let ids = |fav: serde_json::Value| -> Vec<i64> {
+        let f: WorkFilter = serde_json::from_value(serde_json::json!({ "favorite": fav, "sort": "title" })).unwrap();
+        s.list_works(&f).unwrap().iter().map(|w| w.id).collect()
+    };
+    assert_eq!(ids(true.into()), [w.id]);
+    assert_eq!(ids(serde_json::Value::Null).len(), 2);
+}
+
+#[test]
 fn progress_resume_and_next() {
     let s = store();
     let w = s.create_work("anime", "A").unwrap();

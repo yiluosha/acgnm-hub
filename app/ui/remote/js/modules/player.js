@@ -2,7 +2,7 @@
 // Same looks and data as the desktop player (resume, marks, comments, skipping intros), other engine.
 import { openBook } from './reader/index.js';
 import { h, clear, fmtTime, toast, toastErr, menu, rangeFill, fmtScore, modal } from '../util.js';
-import { call, bus, app, getJson, saveProgress } from '../api.js';
+import { call, bus, app, getJson, saveProgress, ping, Offline } from '../api.js';
 import { icon } from '../icons.js';
 import * as keys from '../shortcuts.js';
 import { rating, comments, fmtClock } from '../components.js';
@@ -39,7 +39,7 @@ async function show(ctx, start) {
   save(true);
   const my = ++S.token;
   clearTimeout(S.nextTimer);
-  Object.assign(S, { ctx, info: null, work: null, subs: [], subIndex: -1, skipShown: null, failed: false });
+  Object.assign(S, { ctx, info: null, work: null, subs: [], subIndex: -1, skipShown: null, failed: false, parked: false });
   subView.set(null);
   clear(el.extra); clear(el.skip); clear(el.problem); closePop();
   if (!S.visible) {
@@ -143,7 +143,7 @@ export function back() {
   else close();
 }
 function save(leaving = false) {
-  if (!S.ctx || !S.visible || S.failed || !(video.currentTime > 0) || video.readyState < 1) return;
+  if (!S.ctx || !S.visible || S.failed || S.parked || !(video.currentTime > 0) || video.readyState < 1) return;
   S.lastSave = Date.now();
   saveProgress(S.ctx.media.id, video.currentTime, isFinite(video.duration) ? video.duration : S.info?.duration, { leaving });
 }
@@ -181,6 +181,15 @@ function copyLink(url) {
   toast(ok ? '已複製。在 mpv 或 VLC 選「開啟網址」貼上，12 小時內有效。' : url, { timeout: 7000 });
 }
 
+/** What was watched elsewhere counts now: this player's own place isn't saved until it plays again. */
+function park(c, at) {
+  if (S.ctx !== c) return;
+  S.parked = true;
+  if (at == null) return;
+  S.startAt = at; // for a file that hasn't loaded
+  if (video.readyState >= 1) seekTo(at);
+}
+
 /** Other players can't report back, so ask once on return. */
 function afterExternal(c) {
   modal((close) => {
@@ -189,12 +198,14 @@ function afterExternal(c) {
     return h('div.stack', h('h2', '看到哪裡了？'),
       h('div.muted', `${c.displayTitle} ${c.displaySubtitle || ''}。別的播放器不會回報進度，要在這裡記一下。`),
       h('div.row.wrap',
-        h('button.btn.primary', { onclick: () => done(() => call('watched.set', { type: c.episode ? 'episode' : 'media', id: c.episode?.id ?? c.media.id, watched: true })) }, '看完了'),
+        h('button.btn.primary', { onclick: () => done(async () => { await call('watched.set', { type: c.episode ? 'episode' : 'media', id: c.episode?.id ?? c.media.id, watched: true }); park(c); }) }, '看完了'),
         inp,
         h('button.btn', { onclick: () => {
           const p = inp.value.trim().split(/[:：.\s]/).map(Number);
           if (!inp.value.trim() || p.some(isNaN)) return toast('請輸入時間，例如 12:34');
-          done(() => saveProgress(c.media.id, p.reduce((a, b) => a * 60 + b, 0), c.media.duration || S.info?.duration));
+          const at = p.reduce((a, b) => a * 60 + b, 0);
+          park(c, at);
+          done(() => saveProgress(c.media.id, at, c.media.duration || S.info?.duration));
         } }, '記到這個時間'),
         h('button.btn.ghost', { onclick: () => close() }, '略過')));
   });
@@ -266,7 +277,7 @@ function ripple(side, total) {
 
 function wireVideo() {
   video.addEventListener('loadedmetadata', () => { if (S.startAt > 0.5 && S.startAt < (video.duration || Infinity) - 1) video.currentTime = S.startAt; S.startAt = 0; decor(); });
-  video.addEventListener('play', () => { updatePlay(); wake(); });
+  video.addEventListener('play', () => { S.parked = false; updatePlay(); wake(); });
   video.addEventListener('pause', () => { updatePlay(); if (!video.ended) save(); wake(true); });
   video.addEventListener('ratechange', updateSpeed);
   video.addEventListener('waiting', () => clear(el.center).append(h('div.pl-buffer')));
@@ -283,24 +294,54 @@ function wireVideo() {
     clear(el.center);
     // Lost connection and unknown format look alike here: ask the laptop.
     const my = S.token;
-    const at = video.currentTime || S.startAt;
+    const lost = video.error?.code === 2, playing = !video.paused;
+    S.startAt = video.currentTime || S.startAt;
     try {
+      await ping();
+      if (my !== S.token) return;
+      if (lost && !S.retried) { S.retried = true; setTimeout(() => (S.retried = false), 8000); reload(playing); return; }
+      if (lost) return reconnect('連線不穩，重新連線中…', playing);
       const info = await getJson(`/media/${S.ctx.media.id}/info`);
       if (my !== S.token) return;
       S.info = info;
-      S.startAt = at;
-      if (video.error?.code === 2 && !S.retried) { S.retried = true; setTimeout(() => (S.retried = false), 8000); video.load(); play(); return; }
       const v = info.tracks.find((t) => t.kind === 'video');
       problem(`瀏覽器播不了這個檔案${v ? `（${v.label}）` : ''}。`, true);
     } catch (e) {
       if (my !== S.token) return;
-      S.startAt = at;
-      clear(el.problem).append(h('div.pl-problem', h('div.k', e.message), h('div.row', h('button.btn.primary', { onclick: () => { clear(el.problem); video.load(); play(); } }, '再試一次'))));
+      if (e instanceof Offline) return reconnect(e.message, playing);
+      clear(el.problem).append(h('div.pl-problem', h('div.k', e.message), h('div.row', h('button.btn.primary', { onclick: () => reload(true) }, '再試一次'))));
     }
   });
   document.addEventListener('visibilitychange', () => { if (document.hidden) save(true); });
   window.addEventListener('pagehide', () => save(true));
   document.addEventListener('fullscreenchange', () => { el.fsBtn.innerHTML = icon(document.fullscreenElement ? 'exitFullscreen' : 'fullscreen'); });
+}
+
+/** Load the same file again and go on where it stopped (S.startAt). */
+function reload(playing) {
+  const my = S.token;
+  clear(el.problem);
+  video.load();
+  if (playing) play();
+  // Lost before the file's details arrived: fetch them now.
+  if (!S.info) getJson(`/media/${S.ctx.media.id}/info`).then((info) => { if (my === S.token) { S.info = info; decor(); loadSubs(my, info); } }).catch(() => {});
+}
+/** The laptop went away: ask every few seconds, and go on by itself once it answers. */
+function reconnect(message, playing) {
+  const my = S.token;
+  let timer = 0;
+  const ask = async () => {
+    clearTimeout(timer);
+    const there = await ping().then(() => true, () => false);
+    if (my !== S.token || !box.isConnected) return;
+    if (there) return reload(playing);
+    clearTimeout(timer);
+    timer = setTimeout(ask, 3000);
+  };
+  const box = h('div.pl-problem', h('div.k', message), h('div.row', h('span.spinner'), h('span.grow', '連上之後會自動繼續。'), h('button.btn', { onclick: ask }, '現在就試')));
+  clear(el.problem).append(box);
+  timer = setTimeout(ask, 3000);
+  wake(true);
 }
 
 function mediaSession() {

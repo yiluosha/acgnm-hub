@@ -118,6 +118,17 @@ impl Env {
 }
 
 #[test]
+fn a_new_name_reaches_the_device_at_once() {
+    let e = Env::new();
+    let t = e.pair();
+    assert_eq!(e.call(&t, "app.info", json!({})).json()["device"], "測試平板");
+    let id = e.share.status().unwrap()["devices"][0]["id"].as_i64().unwrap();
+    e.share.rename(id, " 客廳平板 ").unwrap();
+    assert_eq!(e.call(&t, "app.info", json!({})).json()["device"], "客廳平板");
+    assert_eq!(e.share.status().unwrap()["devices"][0]["name"], "客廳平板");
+}
+
+#[test]
 fn nothing_without_pairing() {
     let e = Env::new();
     for token in ["", "0000", &"0".repeat(64)] {

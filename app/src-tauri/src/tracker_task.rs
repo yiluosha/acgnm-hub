@@ -51,6 +51,10 @@ pub fn run_all(app: &AppHandle, background: bool) -> Result<Value> {
         return Ok(json!({ "busy": true }));
     }
     let res = run_inner(app, background);
+    if res.is_err() {
+        // Otherwise the page would show a check that never ends.
+        let _ = app.emit("tracker", json!({ "type": "done", "summary": null }));
+    }
     RUNNING.store(false, Ordering::SeqCst);
     res
 }

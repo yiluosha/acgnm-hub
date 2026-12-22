@@ -1,4 +1,4 @@
-import { h, clear, escapeHtml, cover, posterCard, KIND, REL, ROLE, SEASON_KIND, statusFor, isReading, unitOf, placeText, begun, fmtTime, fmtScore, toast, toastErr, confirmBox, promptBox, modal, menu, phGradient, relTime } from '../util.js';
+import { h, clear, escapeHtml, cover, posterCard, KIND, REL, ROLE, SEASON_KIND, statusFor, isReading, unitOf, placeText, begun, fmtTime, fmtScore, toast, toastErr, confirmBox, promptBox, modal, menu, phGradient, relTime, readNumber, busy, working } from '../util.js';
 import { call, coverUrl, can } from '../api.js';
 import { icon } from '../icons.js';
 import { router } from '../router.js';
@@ -8,7 +8,7 @@ import { playMedia } from './player.js';
 import { subscriptionDialog } from './tracker.js';
 import { addLinkDialog, siteOf } from './shelf.js';
 
-let currentSeason = new Map(); // workId -> season index
+let currentSeason = new Map(); // workId -> season id
 const NOT_BACK = '之後掃描也不會再加回來；要找回來，用設定 → 作品庫 →「找回移除過的項目」。';
 
 export async function renderWork(page, { id }) {
@@ -188,12 +188,12 @@ function seekFromComment(d, t, c) {
 function renderSeasons(root, d) {
   clear(root);
   const w = d.work;
-  const idx = Math.min(currentSeason.get(w.id) ?? 0, Math.max(0, d.seasons.length - 1));
+  const idx = Math.max(0, d.seasons.findIndex((s) => s.season.id === currentSeason.get(w.id)));
   const reading = isReading(w.kind);
-  const tabs = h('div.season-tabs', d.seasons.map((s, i) => h('button' + (i === idx ? '.active' : ''), { onclick: () => { currentSeason.set(w.id, i); renderSeasons(root, d); } },
+  const tabs = h('div.season-tabs', d.seasons.map((s, i) => h('button' + (i === idx ? '.active' : ''), { onclick: () => { currentSeason.set(w.id, s.season.id); renderSeasons(root, d); } },
     seasonTitle(s.season), h('span.cnt', s.episodes.length))));
   root.append(h('div.section-head', h('h2', w.kind === 'illustration' ? '圖與連結' : reading ? '卷與話' : '集數'), h('span.spacer'),
-    !can('seasons.add') ? null : reading ? [h('button.btn.sm', { onclick: () => addBook(w, d), html: icon('plus') + '加入檔案' }), h('button.btn.sm', { onclick: () => addLinkDialog({ workId: w.id, kind: w.kind }), html: icon('link') + '加入連結' })] : h('button.btn.sm', { onclick: async () => { const s = await call('seasons.add', { workId: w.id }); currentSeason.set(w.id, d.seasons.length); router.refresh(); }, html: icon('plus') + '新增季' })));
+    !can('seasons.add') ? null : reading ? [h('button.btn.sm', { onclick: () => addBook(w, d), html: icon('plus') + '加入檔案' }), h('button.btn.sm', { onclick: () => addLinkDialog({ workId: w.id, kind: w.kind }), html: icon('link') + '加入連結' })] : h('button.btn.sm', { onclick: (e) => busy(e.currentTarget, async () => { const s = await call('seasons.add', { workId: w.id }); currentSeason.set(w.id, s.id); router.refresh(); }), html: icon('plus') + '新增季' })));
   if (!d.seasons.length) {
     root.append(h('div.muted', !can('seasons.add') ? '這裡還沒有東西。' : reading ? '還沒有檔案。把放檔案的資料夾加進作品庫，或在這裡加入單一檔案、官方頁連結。' : '還沒有集數。掃描資料夾、加入追蹤來源，或手動新增一季。'));
     return;
@@ -281,10 +281,10 @@ function epMenu(ev, e, s, d) {
 function episodeDialog(e, s, d) {
   const reading = isReading(d.work.kind);
   const label = (s.number > 1 ? `第 ${s.number} 季 · ` : '') + (e.number != null ? `第 ${e.number} ${unitOf(s.kind)}` : e.title);
-  modal(() => h('div.stack',
+  modal((close) => h('div.stack',
     h('h2', [d.work.title, label].filter(Boolean).join(' · ')),
     h('div.row', h('span.muted', reading ? '評分' : '這一集的評分'), rating({ type: 'episode', id: e.id, value: e.score, onChange: () => {} })),
-    comments({ type: 'episode', id: e.id, onSeek: (t, c, unit) => e.media[0] && playMedia(e.media[0].id, unit === 'ms' ? t : t - 1), placeholder: formatOf(e) === 'text' ? '寫點什麼…（@段120 標記段落，點一下就能跳過去）' : reading ? '寫點什麼…（@p12 或 @p12-14 標記頁數，點一下就能跳過去）' : '寫點什麼…（@12:34 或 @12:34-13:05 標記片段，點一下就能從那裡播放）' }),
+    comments({ type: 'episode', id: e.id, onSeek: (t, c, unit) => { if (!e.media[0]) return toast(reading ? '這裡還沒有檔案' : '這一集還沒有片源'); close(); playMedia(e.media[0].id, unit === 'ms' ? t : t - 1); }, placeholder: formatOf(e) === 'text' ? '寫點什麼…（@段120 標記段落，點一下就能跳過去）' : reading ? '寫點什麼…（@p12 或 @p12-14 標記頁數，點一下就能跳過去）' : '寫點什麼…（@12:34 或 @12:34-13:05 標記片段，點一下就能從那裡播放）' }),
   ), { wide: true, onClose: () => router.refresh() });
 }
 
@@ -351,6 +351,7 @@ function editEpisode(e, d) {
     return h('div.stack', h('h2', '編輯集數'),
       h('div.kv', h('label', '集數'), num, h('label', '標題'), title, h('label', '類型'), kind, h('label', '所屬季'), season),
       h('div.foot', h('button.btn.ghost', { onclick: () => close() }, '取消'), h('button.btn.primary', { onclick: async () => {
+        if (num.validity.badInput) return toast('集數要填數字', { error: true });
         try {
           await call('episodes.update', { id: e.id, number: num.value === '' ? null : +num.value, title: title.value, kind: kind.value, seasonId: +season.value });
           close(); router.refresh();
@@ -379,7 +380,7 @@ function seasonMenu(anchor, sv, d) {
 
 function editSeason(s) {
   modal((close) => {
-    const num = h('input.input', { type: 'number', value: s.number });
+    const num = h('input.input', { type: 'number', min: 0, step: 1, value: s.number });
     const title = h('input.input', { value: s.title, placeholder: '例如：第二季、劇場版、鎮魂歌篇' });
     const kind = h('select.select', Object.entries(SEASON_KIND).map(([k, l]) => h('option', { value: k, selected: s.kind === k }, l)));
     const year = h('input.input', { type: 'number', value: s.year ?? '' });
@@ -393,8 +394,12 @@ function editSeason(s) {
         h('label', '片頭'), h('div.row', is, '到', ie), h('label', '片尾開始'), os),
       h('div.muted', { style: { fontSize: '12px' } }, '片頭片尾時間整季共用。影片有 OP/ED 章節時會自動偵測，不用填。播放時也能在「更多」選單用目前時間設定。'),
       h('div.foot', h('button.btn.ghost', { onclick: () => close() }, '取消'), h('button.btn.primary', { onclick: async () => {
+        const n = readNumber(num.value, { min: 0 });
+        if (n == null) { num.value = s.number; return toast('季數要填 0 以上的整數（0 是特別篇）', { error: true }); }
+        if (year.validity.badInput) return toast('年份要填數字', { error: true });
+        if ([is, ie, os].some((i) => Number.isNaN(parse(i.value)))) return toast('時間請填成 01:30 這樣的格式', { error: true });
         try {
-          await call('seasons.update', { id: s.id, patch: { number: +num.value, title: title.value, kind: kind.value, year: year.value ? +year.value : null, skipIntroStart: parse(is.value), skipIntroEnd: parse(ie.value), skipOutroStart: parse(os.value) } });
+          await call('seasons.update', { id: s.id, patch: { number: n, title: title.value, kind: kind.value, year: year.value ? +year.value : null, skipIntroStart: parse(is.value), skipIntroEnd: parse(ie.value), skipOutroStart: parse(os.value) } });
           close(); router.refresh();
         } catch (er) { toastErr(er); }
       } }, '儲存')));
@@ -404,7 +409,7 @@ function editSeason(s) {
 function coverMenu(anchor, w) {
   menu(anchor, [
     { text: '選擇圖片檔…', icon: 'file', run: async () => { try { await call('works.pickCover', { id: w.id }); router.refresh(); } catch (e) { toastErr(e); } } },
-    { text: '從網址下載…', icon: 'link', run: async () => { const u = await promptBox('封面圖片網址', { placeholder: 'https://…' }); if (u) { try { await call('works.setCoverUrl', { id: w.id, url: u }); router.refresh(); } catch (e) { toastErr(e); } } } },
+    { text: '從網址下載…', icon: 'link', run: async () => { const u = await promptBox('封面圖片網址', { placeholder: 'https://…' }); if (u && await working('正在下載封面…', () => call('works.setCoverUrl', { id: w.id, url: u }))) router.refresh(); } },
     w.kind === 'illustration' ? null : { text: '從 AniList 抓資料與封面…', icon: 'sparkle', run: () => anilistDialog(w) },
     w.cover ? { text: '移除封面', icon: 'x', run: async () => { await call('works.update', { id: w.id, patch: { cover: '' } }); router.refresh(); } } : null,
   ]);
@@ -424,7 +429,7 @@ function workMenu(anchor, w, d) {
     { text: '設定世界觀', icon: 'universe', run: () => universeDialog(w, d) },
     '-',
     { text: '把另一部作品合併進來…', icon: 'merge', run: () => modal(workPicker({ exclude: w.id, title: `合併到「${w.title}」`, extra: h('div.muted', { style: { marginBottom: '10px' } }, '選中的作品的季、集數、tag、留言會移到這裡，然後刪除那一筆。相同的季和集數會合成一個，片源和看過紀錄都保留。'), onPick: async (o) => {
-      if (await confirmBox(`把「${o.title}」合併到「${w.title}」？`, null, { ok: '合併' })) { await call('works.merge', { into: w.id, from: o.id }); router.refresh(); }
+      if (await confirmBox(`把「${o.title}」合併到「${w.title}」？`, null, { ok: '合併' })) { await working('正在合併…', () => call('works.merge', { into: w.id, from: o.id })); router.refresh(); }
     } }), { wide: true }) },
     { text: '刪除作品', icon: 'trash', danger: true, run: async () => {
       if (await confirmBox(`刪除「${w.title}」？`, '作品庫裡的紀錄、評分和留言會刪除；檔案不會刪除。' + NOT_BACK, { danger: true, ok: '刪除' })) { await call('works.delete', { id: w.id }); router.back(); }
@@ -446,6 +451,7 @@ function editWork(w) {
     return h('div.stack', h('h2', '編輯作品'),
       h('div.kv', h('label', '標題'), f.title, h('label', '原文標題'), f.native, h('label', '別名'), f.alt, h('label', '類型'), f.kind, h('label', '年份'), f.year, h('label', '簡介'), f.syn),
       h('div.foot', h('button.btn.ghost', { onclick: () => close() }, '取消'), h('button.btn.primary', { onclick: async () => {
+        if (f.year.validity.badInput) return toast('年份要填數字', { error: true });
         try {
           await call('works.update', { id: w.id, patch: { title: f.title.value, titleNative: f.native.value, titleAlt: f.alt.value.split('\n'), kind: f.kind.value, year: f.year.value ? +f.year.value : null, synopsis: f.syn.value } });
           close(); router.refresh();

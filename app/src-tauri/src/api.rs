@@ -61,6 +61,7 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
                 None => app.dialog().file().set_title("選擇影片資料夾").blocking_pick_folder().and_then(|p| p.into_path().ok()),
             };
             let Some(p) = picked else { return ok() };
+            let _ = tauri::Emitter::emit(app, "scan-start", ());
             let mut f = tracker_task::folders(&st);
             if !f.contains(&p) {
                 f.push(p.clone());
@@ -99,6 +100,7 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
             };
             let picked = if f.path.as_os_str().is_empty() { app.dialog().file().set_title(what).blocking_pick_folder().and_then(|p| p.into_path().ok()) } else { Some(f.path.clone()) };
             let Some(path) = picked else { return ok() };
+            let _ = tauri::Emitter::emit(app, "scan-start", ());
             let f = ReadFolder { path, ..f };
             let mut all = tracker_task::read_folders(&st);
             all.retain(|x| x.path != f.path);

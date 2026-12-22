@@ -252,8 +252,7 @@ impl Share {
         if name.is_empty() {
             bail!("名稱不可空白");
         }
-        lock(&self.store).conn.execute("UPDATE share_devices SET name=?2 WHERE id=?1", (id, name))?;
-        Ok(())
+        lock(&self.devices).rename(&lock(&self.store), id, name)
     }
 }
 
@@ -479,7 +478,7 @@ fn call(st: &State, device: &Arc<Device>, b: &Value) -> Result<Res> {
     let method = b["method"].as_str().unwrap_or("");
     let args = b.get("args").cloned().unwrap_or(Value::Null);
     let v = match method {
-        "app.info" => json!({ "remote": true, "computer": computer_name(), "device": device.name, "version": env!("CARGO_PKG_VERSION"), "assetBase": "/", "settings": st.host.settings() }),
+        "app.info" => json!({ "remote": true, "computer": computer_name(), "device": *lock(&device.name), "version": env!("CARGO_PKG_VERSION"), "assetBase": "/", "settings": st.host.settings() }),
         "unpair" => {
             lock(&st.devices).revoke(&lock(&st.store), device.id)?;
             st.host.devices_changed();

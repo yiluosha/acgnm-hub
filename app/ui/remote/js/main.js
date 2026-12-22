@@ -124,6 +124,7 @@ function pairScreen(computer, message) {
 }
 
 async function start() {
+  window.addEventListener('unhandledrejection', (e) => toastErr(e.reason)); // a failed action must not look like nothing happened
   // The one-time secret from the QR code; removed from the address right away.
   const secret = location.hash.match(/^#pair=([0-9a-f]+)$/)?.[1];
   if (secret) history.replaceState(null, '', '/');

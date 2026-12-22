@@ -1,14 +1,42 @@
-import { h, clear, toast, toastErr, confirmBox, STATUS, KIND } from '../util.js';
-import { call, app, setSetting } from '../api.js';
+import { h, clear, toast, toastErr, confirmBox, readNumber, busy, STATUS, KIND } from '../util.js';
+import { call, app, bus, setSetting } from '../api.js';
 import { icon } from '../icons.js';
 import { router } from '../router.js';
-import { ACTIONS, SCOPES, keysFor, prettyKey, keyOf } from '../shortcuts.js';
+import { ACTIONS, SCOPES, keysFor, prettyKey, keyOf, clashes, record } from '../shortcuts.js';
 import { addFolderFlow } from './shelf.js';
+import { scanButton } from './library.js';
 import { applyTheme } from '../main.js';
 import { renderShare } from './share.js';
 
 const SECTIONS = [['library', '作品庫'], ['player', '播放'], ['reader', '閱讀'], ['tracker', '追蹤新集數'], ['share', '平板與區網分享'], ['look', '外觀'], ['keys', '快捷鍵'], ['sources', '片源與 Plugin'], ['about', '關於']];
 let active = 'library';
+
+let stopRecording = null;
+/** Wait for one key or combination. Escape, a click, leaving the page or the window ends it. */
+function recordKey(btn, onKey) {
+  const text = btn.textContent;
+  btn.textContent = '請按鍵…（Esc 取消）';
+  const stop = () => {
+    record(null);
+    offRoute();
+    window.removeEventListener('mousedown', stop, true);
+    window.removeEventListener('blur', stop);
+    btn.textContent = text;
+    stopRecording = null;
+  };
+  stopRecording?.();
+  stopRecording = stop;
+  const offRoute = bus.on('route', stop);
+  window.addEventListener('mousedown', stop, true);
+  window.addEventListener('blur', stop);
+  record((e) => {
+    if (e.key === 'Escape') return stop();
+    const k = e.repeat ? '' : keyOf(e);
+    if (!k) return; // Shift, Ctrl or Alt so far: the rest of the combination follows
+    stop();
+    onKey(k);
+  });
+}
 
 export async function renderSettings(page, params = {}) {
   if (params.section) active = params.section;
@@ -19,14 +47,17 @@ export async function renderSettings(page, params = {}) {
   page.append(h('h1', { style: { marginBottom: '22px' } }, '設定'), h('div.settings', nav, body));
 
   const toggle = (key) => { const i = h('input', { type: 'checkbox', checked: !!s[key], onchange: () => setSetting(key, i.checked) }); return h('label.switch', i, h('span')); };
-  const number = (key, opts = {}) => { const i = h('input.input', { type: 'number', value: s[key], style: { width: '90px' }, ...opts, onchange: () => setSetting(key, +i.value) }); return i; };
-  const select = (key, options) => { const el = h('select.select', { onchange: () => setSetting(key, el.value) }, options.map(([k, l]) => h('option', { value: k, selected: s[key] === k }, l))); return el; };
-  const scanNow = async () => {
-    try {
-      const r = await call('library.scan', { markNew: true });
-      toast(`掃描完成（${(r.millis / 1000).toFixed(1)} 秒）：新增 ${r.added} 個檔案${r.missing ? `，${r.missing} 個檔案不見了` : ''}${r.restored ? `，${r.restored} 個檔案回來了` : ''}`);
-    } catch (e) { toastErr(e); }
+  const number = (key, opts) => {
+    let good = Math.min(opts.max, Math.max(opts.min, +s[key] || 0));
+    const i = h('input.input', { type: 'number', step: 1, value: good, style: { width: '90px' }, ...opts, onchange: async () => {
+      const v = readNumber(i.value, opts);
+      if (v == null) toast(`請輸入 ${opts.min} 到 ${opts.max} 的數字`, { error: true });
+      else try { await setSetting(key, v); good = v; } catch (e) { toastErr(e); }
+      i.value = good;
+    } });
+    return i;
   };
+  const select = (key, options) => { const el = h('select.select', { onchange: () => setSetting(key, el.value) }, options.map(([k, l]) => h('option', { value: k, selected: s[key] === k }, l))); return el; };
   const row = (label, desc, control) => h('div.setting', h('div.lbl', h('div', label), desc ? h('div.d', desc) : null), control);
   const group = (title, ...rows) => h('div.setting-group', h('h2', title), h('div', rows.filter(Boolean)));
 
@@ -37,7 +68,7 @@ export async function renderSettings(page, params = {}) {
         h('button.btn.sm', { onclick: () => call('system.openPath', { path: f }) }, '開啟'),
         h('button.btn.sm.danger', { onclick: async () => { if (await confirmBox('從作品庫移除這個資料夾？', '不會刪除任何檔案，也不會刪除已建立的作品。', { ok: '移除' })) { await call('library.removeFolder', { path: f }); router.refresh(); } } }, '移除')))),
       row(folders.length ? '再加一個資料夾' : '還沒有資料夾', '我會依檔名整理成作品、季與集數。子資料夾名稱（如「Season 2」）也會參考。', h('button.btn.primary.sm', { onclick: () => addFolderFlow('anime'), html: icon('folder') + '加入資料夾' })),
-      row('重新掃描', '已經認得的檔案不會重新分析，只找新增、刪除和移回來的檔案。', h('button.btn.sm', { onclick: () => scanNow() }, '立即掃描')),
+      row('重新掃描', '已經認得的檔案不會重新分析，只找新增、刪除和移回來的檔案。', scanButton('button.btn.sm', '立即掃描')),
     ), group('漫畫、小說、插畫資料夾',
       ...(s['reader.folders'] || []).map((f) => row(f.path, [KIND[f.kind], f.kind === 'illustration' ? (f.group === 'folder' ? '每個資料夾一組' : { artist: '子資料夾是繪師', tag: '子資料夾是 tag' }[f.sub] || '每張圖一件') : null].filter(Boolean).join(' · '), h('div.row',
         h('button.btn.sm', { onclick: () => call('system.openPath', { path: f.path }) }, '開啟'),
@@ -132,27 +163,41 @@ export async function renderSettings(page, params = {}) {
   if (active === 'keys') {
     const box = h('div.card', { style: { overflow: 'hidden' } });
     const over = { ...(s.shortcuts || {}) };
+    /** `keys` null = back to the defaults. A key does one thing per scope, so it is taken from the action that had it. */
+    const assign = async (id, keys) => {
+      const [, label, defaults, scope] = ACTIONS.find((a) => a[0] === id);
+      const want = keys || defaults;
+      const found = clashes(id, want);
+      const taken = found.filter((c) => c.same);
+      const shared = keys ? found.filter((c) => !c.same) : []; // the defaults overlap on purpose
+      if (taken.length || shared.length) {
+        const names = (cs) => cs.map((c) => `「${c.label}」`).join('、');
+        const text = [
+          taken.length ? `${names(taken)}正在用這個鍵。改給「${label}」之後，原本的動作就不能再用它。` : '',
+          shared.length ? (scope === 'global' ? `${shared.map((c) => `${SCOPES[c.scope]}的「${c.label}」`).join('、')}也用這個鍵，那時會以它為準。` : `全域的${names(shared)}也用這個鍵，${SCOPES[scope]}會以「${label}」為準。`) : '',
+        ].filter(Boolean).join('');
+        const which = keys && keys.length === 1 ? prettyKey(keys[0]) : '這些按鍵';
+        if (!(await confirmBox(`${which} 已經有別的作用`, text, { ok: '還是要用' }))) return;
+      }
+      for (const c of taken) over[c.id] = keysFor(c.id).filter((k) => !want.includes(k));
+      if (keys) over[id] = keys; else delete over[id];
+      try { await setSetting('shortcuts', over); } catch (e) { toastErr(e); }
+      router.refresh();
+    };
     for (const [id, label, defaults, scope] of ACTIONS) {
       const ks = keysFor(id);
-      const kbds = h('div.row', ks.map((k) => h('kbd', prettyKey(k))));
-      const rec = h('button.btn.sm', { onclick: () => {
-        rec.textContent = '請按鍵…';
-        const onKey = async (e) => {
-          e.preventDefault(); e.stopPropagation();
-          window.removeEventListener('keydown', onKey, true);
-          if (e.key === 'Escape') { rec.textContent = '修改'; return; }
-          const k = keyOf(e);
-          over[id] = [k];
-          await setSetting('shortcuts', over);
-          router.refresh();
-        };
-        window.addEventListener('keydown', onKey, true);
-      } }, '修改');
-      const reset = over[id] ? h('button.btn.sm.ghost', { onclick: async () => { delete over[id]; await setSetting('shortcuts', over); router.refresh(); } }, '還原') : h('span');
+      const kbds = h('div.row', ks.length ? ks.map((k) => h('kbd', prettyKey(k))) : h('span.muted', '沒有按鍵'));
+      const rec = h('button.btn.sm', { onclick: () => recordKey(rec, (k) => {
+        if (id !== 'seekPercent') return assign(id, [k]);
+        // One key per tenth: the digit pressed stands for all ten.
+        if (!/(^|\+)\d$/.test(k)) return toast('這個功能要用數字鍵，可以加 Ctrl 或 Alt', { error: true });
+        assign(id, defaults.map((n) => k.slice(0, -1) + n));
+      }) }, '修改');
+      const reset = over[id] ? h('button.btn.sm.ghost', { onclick: () => assign(id, null) }, '還原') : h('span');
       box.append(h('div.shortcut-row', h('div', label, h('span.muted', { style: { fontSize: '11.5px', marginLeft: '8px' } }, SCOPES[scope])), kbds, h('div.row', rec, reset)));
     }
     body.append(h('div.setting-group', h('div.row', h('h2.grow', '快捷鍵'), h('button.btn.sm', { onclick: async () => { await setSetting('shortcuts', {}); router.refresh(); } }, '全部還原')),
-      h('div.muted', { style: { margin: '6px 0 12px', fontSize: '12.5px' } }, '預設參考 YouTube。Shift+. 就是 >，Shift+N 就是 N。'), box));
+      h('div.muted', { style: { margin: '6px 0 12px', fontSize: '12.5px' } }, '預設參考 YouTube。Shift+. 就是 >，Shift+N 就是 N。按「修改」後按下按鍵或組合鍵，例如 Ctrl+Shift+N。'), box));
   }
   if (active === 'sources') {
     const ps = await call('providers.list');
@@ -160,8 +205,8 @@ export async function renderSettings(page, params = {}) {
       ...ps.map((p) => row(p.name, [p.note, [p.canList && '可讀清單', p.canSearch && '可搜尋', p.canDownload && '可下載'].filter(Boolean).join('、')].filter(Boolean).join(' · '), h('span.badge', p.id)))),
       group('Plugin（接任意線上片源）',
         row('Plugin 資料夾', '把 plugin 放進下列任一資料夾，每個 plugin 一個子資料夾，含 plugin.json。格式見 docs/PLUGINS.md。', h('div', (info.pluginDirs || []).map((d) => h('div.row', { style: { fontSize: '12px' } }, h('span.grow.ellipsis', d), h('button.btn.sm', { onclick: () => call('system.openPath', { path: d }).catch(() => toast('資料夾還不存在，請先建立它')) }, '開啟'))))),
-        row('更新 yt-dlp', 'YouTube 等網站常改版，播放失敗時先更新 yt-dlp。', h('button.btn.sm', { onclick: async (e) => { e.target.disabled = true; try { toast(await call('tools.updateYtdlp') || '已是最新版'); } catch (er) { toastErr(er); } e.target.disabled = false; } }, '檢查更新')),
-        row('重新載入 plugin', null, h('button.btn.sm', { onclick: async () => { const r = await call('providers.reload'); toast(`載入了 ${r.length} 個片源`); router.refresh(); } }, '重新載入')),
+        row('更新 yt-dlp', 'YouTube 等網站常改版，播放失敗時先更新 yt-dlp。', h('button.btn.sm', { onclick: (e) => busy(e.currentTarget, async () => toast(await call('tools.updateYtdlp') || '已是最新版')) }, '檢查更新')),
+        row('重新載入 plugin', null, h('button.btn.sm', { onclick: (e) => busy(e.currentTarget, async () => { const r = await call('providers.reload'); toast(`載入了 ${r.length} 個片源`); router.refresh(); }) }, '重新載入')),
       ));
   }
   if (active === 'about') {

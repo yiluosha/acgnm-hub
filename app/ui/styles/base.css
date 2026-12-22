@@ -140,6 +140,8 @@ kbd {
 }
 
 #view { flex: 1; overflow-y: auto; overflow-x: hidden; outline: none; position: relative; scroll-behavior: smooth; }
+#view.loading::before { content: ""; position: sticky; top: 0; z-index: 15; display: block; height: 3px; margin-bottom: -3px; background: linear-gradient(90deg, transparent, var(--accent), transparent); background-size: 40% 100%; background-repeat: no-repeat; animation: load-bar 1.1s linear infinite; }
+@keyframes load-bar { from { background-position: -70% 0; } to { background-position: 170% 0; } }
 .page { padding: 28px 36px 64px; max-width: 1680px; margin: 0 auto; animation: page-in .25s var(--ease); }
 @keyframes page-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 

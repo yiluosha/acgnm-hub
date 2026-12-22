@@ -75,7 +75,7 @@ function buildSidebar() {
     } catch {}
   };
   document.addEventListener('badge-refresh', refreshBadge);
-  refreshBadge();
+  bus.on('route', refreshBadge); // also after every router.refresh(), which follows each change to an item
 }
 
 function wireTitlebar() {
@@ -127,6 +127,7 @@ function wireDrops() {
 }
 
 async function start() {
+  window.addEventListener('unhandledrejection', (e) => toastErr(e.reason)); // a failed action must not look like nothing happened
   wireTitlebar();
   if (!inTauri) {
     document.getElementById('view').append(h('div.page', h('div.empty', h('h2', 'ACGNM Hub'), h('div', '請用桌面程式開啟。'))));

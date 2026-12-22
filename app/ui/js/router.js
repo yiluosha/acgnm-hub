@@ -1,4 +1,4 @@
-import { clear } from './util.js';
+import { clear, loadError } from './util.js';
 import { bus } from './api.js';
 
 const routes = new Map();
@@ -34,13 +34,17 @@ async function render(scroll, keep = false) {
   const page = document.createElement('div');
   page.className = 'page';
   if (keep) page.style.animation = 'none';
+  // The old page stays until the new one is ready; a slow one gets a bar at the top.
+  const slow = setTimeout(() => { if (my === token) view.classList.add('loading'); }, 200);
   try {
     await fn(page, current.params);
   } catch (e) {
     console.error(e);
-    page.textContent = '載入失敗：' + (e?.message || e);
+    page.replaceChildren(loadError(e, () => router.refresh()));
   }
+  clearTimeout(slow);
   if (my !== token) return; // a newer navigation won
+  view.classList.remove('loading');
   clear(view).append(page);
   view.scrollTop = scroll;
   bus.emit('route', current);

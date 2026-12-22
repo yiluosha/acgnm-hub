@@ -29,6 +29,8 @@ async function request(path, options = {}) {
 }
 
 export const getJson = (path) => request(path);
+/** Is the laptop there? Gives up quickly: one that sleeps doesn't answer at all. */
+export const ping = () => request('/api/rev', { signal: AbortSignal.timeout(5000) });
 export const post = (path, body, extra = {}) =>
   request(path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Acgnm': '1' }, body: JSON.stringify(body), ...extra });
 

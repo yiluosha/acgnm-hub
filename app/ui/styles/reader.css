@@ -211,6 +211,7 @@ body.reading #titlebar, body.reading #shell { visibility: hidden; }
 .art-item .many { position: absolute; top: 10px; right: 10px; }
 .art-item .badge { background: rgba(10,11,16,.7); color: #fff; }
 .bulk-bar { position: sticky; bottom: 14px; z-index: 10; margin: 20px auto 0; width: max-content; max-width: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px 10px 18px; background: var(--bg-elev); border: 1px solid var(--border-strong); border-radius: 16px; box-shadow: var(--shadow); }
+.bulk-bar[inert] { opacity: .6; }
 .art-row { display: flex; gap: 12px; overflow-x: auto; padding: 4px 2px 14px; }
 .art-row .art-item { height: 210px; flex: 0 0 auto; }
 .art-row .art-item img { width: auto; min-width: 90px; max-width: 420px; }

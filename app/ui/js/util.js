@@ -64,6 +64,13 @@ export function relTime(ts) {
   return `${dt.getFullYear()}/${dt.getMonth() + 1}/${dt.getDate()}`;
 }
 
+/** The number typed in a field, or null if it isn't one from min to max. Whole numbers unless `step` has decimals. */
+export function readNumber(text, { min = -Infinity, max = Infinity, step = 1 } = {}) {
+  if (!String(text).trim()) return null;
+  const v = Number.isInteger(step) ? Math.round(+text) : Math.round(+text * 100) / 100;
+  return v >= min && v <= max ? v : null;
+}
+
 export function debounce(fn, ms = 200) {
   let t;
   return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
@@ -128,15 +135,43 @@ export function posterCard(w, { onClick, sub } = {}) {
 }
 
 // ── toast ──
-export function toast(msg, { error = false, action, timeout = 3600 } = {}) {
+/** `busy` adds a spinner; `timeout` 0 keeps it until the returned function is called. */
+export function toast(msg, { error = false, action, timeout = 3600, busy = false } = {}) {
   const root = document.getElementById('toast-root');
-  const el = h('div.toast' + (error ? '.err' : ''), h('span', msg), action ? h('button.btn.sm', { onclick: () => { action.run(); close(); } }, action.label) : null);
+  const el = h('div.toast' + (error ? '.err' : ''), busy ? h('span.spinner') : null, h('span', msg), action ? h('button.btn.sm', { onclick: () => { action.run(); close(); } }, action.label) : null);
   root.append(el);
   const close = () => { el.classList.add('out'); setTimeout(() => el.remove(), 220); };
-  setTimeout(close, timeout);
+  if (timeout) setTimeout(close, timeout);
   return close;
 }
 export const toastErr = (e) => toast(String(e?.message || e), { error: true, timeout: 6000 });
+
+// ── loading, working and error states ──
+/** Run `fn` with `btn` disabled and a spinner over it (same size, so nothing moves). Errors are shown. */
+export async function busy(btn, fn) {
+  if (btn.disabled) return;
+  btn.disabled = true;
+  btn.classList.add('busy');
+  try { return await fn(); } catch (e) { toastErr(e); } finally { btn.disabled = false; btn.classList.remove('busy'); }
+}
+/** Run `fn` with a message on screen if it takes a moment. Errors are shown; the result is undefined then. */
+export async function working(msg, fn) {
+  let done = null;
+  const t = setTimeout(() => { done = toast(msg, { busy: true, timeout: 0 }); }, 300);
+  try { return await fn(); } catch (e) { toastErr(e); } finally { clearTimeout(t); done?.(); }
+}
+export const loadError = (e, retry) => h('div.empty', h('h2', '載入失敗'), h('div', String(e?.message || e)), h('div.actions', h('button.btn', { onclick: retry }, '再試一次')));
+
+// ── layers: open dialogs and menus, topmost last ──
+const layers = [];
+const dropLayer = (close) => { const i = layers.indexOf(close); if (i >= 0) layers.splice(i, 1); };
+// One listener for all of them, so Escape closes only the topmost.
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || !layers.length) return;
+  if (e.target.dataset?.ownEscape != null) return; // a field in the dialog that uses Escape itself
+  e.stopPropagation();
+  if (!e.repeat) layers.at(-1)();
+}, true);
 
 // ── modal ──
 export function modal(build, { wide = false, onClose } = {}) {
@@ -145,15 +180,14 @@ export function modal(build, { wide = false, onClose } = {}) {
   const close = (v) => {
     if (closed) return;
     closed = true;
+    dropLayer(close);
     bd.remove();
-    document.removeEventListener('keydown', onKey, true);
     onClose?.(v);
   };
   const box = h('div.modal' + (wide ? '.wide' : ''));
   const bd = h('div.backdrop', { onmousedown: (e) => e.target === bd && close() }, box);
-  const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
-  document.addEventListener('keydown', onKey, true);
   append(box, [build(close)]);
+  layers.push(close);
   root.append(bd);
   setTimeout(() => box.querySelector('input, textarea, select, button.primary')?.focus(), 30);
   return close;
@@ -205,12 +239,12 @@ export function menu(anchor, items) {
   el.style.left = x + 'px';
   el.style.top = y + 'px';
   const onDown = (e) => { if (!el.contains(e.target)) close(); };
-  const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
-  setTimeout(() => { document.addEventListener('mousedown', onDown, true); document.addEventListener('keydown', onKey, true); });
+  setTimeout(() => document.addEventListener('mousedown', onDown, true));
+  layers.push(close);
   function close() {
+    dropLayer(close);
     el.remove();
     document.removeEventListener('mousedown', onDown, true);
-    document.removeEventListener('keydown', onKey, true);
     openMenu = null;
   }
   openMenu = close;
