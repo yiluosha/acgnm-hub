@@ -69,7 +69,7 @@ Get-ChildItem -Recurse *.ps1 | Unblock-File   # 解除「從網路下載」的�
 .\scripts\build-windows.ps1
 ```
 
-腳本會：下載 mpv 與 yt-dlp 到 `dist-bin\`、安裝 tauri-cli（第一次）、跑核心測試、編譯，最後在 `dist\` 產出：
+腳本會：下載 mpv、ffmpeg 與 yt-dlp 到 `dist-bin\`、安裝 tauri-cli（第一次）、跑核心測試、編譯，最後在 `dist\` 產出：
 - `ACGNM Hub_0.1.0_x64-setup.exe`：安裝程式（裝在使用者資料夾，不需要系統管理員）
 - `ACGNM-Hub-portable.zip`：免安裝版，資料存在程式旁的 `data\`
 - `ACGNM-Hub-portable\`：同一份免安裝版，已解壓縮
@@ -117,7 +117,7 @@ Get-ChildItem -Recurse *.ps1 | Unblock-File   # 解除「從網路下載」的�
 | Visual Studio C++ Build Tools、Windows SDK | Visual Studio 的安裝位置 |
 | Tauri 打包工具（NSIS） | 通常在 `%LOCALAPPDATA%\tauri\` |
 
-mpv 與 yt-dlp（`dist-bin\`）、編譯中間檔（`target\`，會很大，可用 `cargo clean` 清掉）和成品（`dist\`）都在專案資料夾裡。
+mpv、ffmpeg 與 yt-dlp（`dist-bin\`）、編譯中間檔（`target\`，會很大，可用 `cargo clean` 清掉）和成品（`dist\`）都在專案資料夾裡。
 
 ## 專案結構
 
@@ -134,4 +134,4 @@ scripts/            Windows 建置腳本
 
 ## 授權
 
-本專案程式碼 MIT。mpv（GPL/LGPL）與 yt-dlp（Unlicense）是以獨立程式方式呼叫，各自依其授權。
+本專案程式碼 MIT。mpv、ffmpeg（GPL/LGPL）與 yt-dlp（Unlicense）是以獨立程式方式呼叫，各自依其授權。

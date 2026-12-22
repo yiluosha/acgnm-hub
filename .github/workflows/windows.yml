@@ -26,7 +26,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install tauri-cli
         run: cargo install tauri-cli --version '^2' --locked
-      - name: Fetch mpv and yt-dlp
+      - name: Fetch mpv, ffmpeg and yt-dlp
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

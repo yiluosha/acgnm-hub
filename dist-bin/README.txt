@@ -1,1 +1,1 @@
-Windows builds put mpv.exe and yt-dlp.exe here (scripts/fetch-deps.ps1).
+Windows builds put mpv.exe, ffmpeg.exe and yt-dlp.exe here (scripts/fetch-deps.ps1).
