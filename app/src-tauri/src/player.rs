@@ -387,7 +387,7 @@ pub fn play(app: &AppHandle, media_id: i64, start_at: Option<f64>) -> Result<Val
 /// Open a path or URL that may not be in the library yet.
 pub fn open_uri(app: &AppHandle, uri: &str) -> Result<Value> {
     let st = st(app);
-    let uri = acgnm_core::provider::normalize_input(uri)?;
+    let uri = st.store().known_uri(uri, acgnm_core::provider::normalize_input(uri)?)?;
     if acgnm_core::read::links::is_reading_site(&uri) {
         open_web_window(app, &uri, &acgnm_core::read::links::site(&uri))?;
         return Ok(json!({ "external": true, "web": true }));
@@ -424,7 +424,9 @@ pub fn open_files(app: &AppHandle, mut paths: Vec<String>) -> Result<Value> {
     let st = st(app);
     let mut queue: Vec<i64> = vec![];
     for p in &paths {
-        let id = st.store().get_or_create_media("local", &acgnm_core::provider::normalize_input(p)?, "")?.id;
+        let uri = acgnm_core::provider::normalize_input(p)?;
+        let s = st.store();
+        let id = s.get_or_create_media("local", &s.known_uri(p, uri)?, "")?.id;
         if !queue.contains(&id) {
             queue.push(id);
         }
