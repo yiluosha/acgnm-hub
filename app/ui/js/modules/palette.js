@@ -1,5 +1,5 @@
 // Command palette (Ctrl+K), open-URL dialog (Ctrl+U), shortcut help (?).
-import { h, clear, modal, debounce, toastErr, KIND, escapeHtml } from '../util.js';
+import { h, clear, modal, debounce, toastErr, KIND, escapeHtml, busy, working } from '../util.js';
 import { call, coverUrl } from '../api.js';
 import { icon } from '../icons.js';
 import { router } from '../router.js';
@@ -111,10 +111,11 @@ export function openUrlDialog() {
       inp, hint,
       h('div.muted', { style: { fontSize: '12.5px' } }, '支援 YouTube 和 yt-dlp 支援的上千個網站、直連影片與串流。巴哈姆特動畫瘋會用官方網頁視窗開啟。'),
       h('div.foot', { style: { justifyContent: 'space-between' } },
-        h('div.row', title, h('button.btn', { onclick: async () => {
+        h('div.row', title, h('button.btn', { onclick: (e) => busy(e.currentTarget, async () => {
           if (!inp.value.trim()) return;
-          try { const r = await call('online.import', { url: inp.value.trim(), title: title.value || undefined }); close(); router.go('work', { id: r.workId }); } catch (e) { toastErr(e); }
-        }, title: '把播放清單整個匯入成一部作品，並自動追蹤新集數' }, '匯入成作品')),
+          const r = await working('正在讀取清單並匯入…', () => call('online.import', { url: inp.value.trim(), title: title.value || undefined }));
+          if (r) { close(); router.go('work', { id: r.workId }); }
+        }), title: '把播放清單整個匯入成一部作品，並自動追蹤新集數' }, '匯入成作品')),
         h('button.btn.primary', { onclick: play, html: icon('play') + '播放' })));
   });
 }

@@ -1,6 +1,6 @@
 // The library side of the Reader: adding folders, saving links to official pages, and the wall of pictures.
-import { h, clear, modal, toast, toastErr, confirmBox, promptBox, debounce, phGradient, statusFor, KIND, menu } from '../util.js';
-import { call, coverUrl, can } from '../api.js';
+import { h, clear, modal, toast, toastErr, confirmBox, promptBox, debounce, phGradient, statusFor, KIND, menu, busy, working } from '../util.js';
+import { call, listen, coverUrl, can } from '../api.js';
 import { icon } from '../icons.js';
 import { router } from '../router.js';
 import { workPicker } from '../components.js';
@@ -37,18 +37,17 @@ export function addFolderFlow(kind = null) {
   }, { wide: true });
 }
 async function pick(kind, group, sub) {
+  // The folder dialog comes first; 'scan-start' says that one was picked.
   let done = null;
+  const off = listen('scan-start', () => { done ??= toast('正在整理，第一次加入大量檔案需要一點時間…', { busy: true, timeout: 0 }); });
   try {
-    const slow = setTimeout(() => { done = toast('整理中，第一次加入大量檔案需要一點時間…', { timeout: 600000 }); }, 2500);
     const r = kind === 'anime' ? await call('library.addFolder') : await call('read.addFolder', { folder: kind === 'illustration' ? { kind, group, sub: group === 'image' ? sub : '' } : { kind } });
-    clearTimeout(slow);
-    done?.();
     if (!r?.report) return;
     const rep = r.report, what = kind === 'anime' ? '支影片' : kind === 'illustration' ? '件插畫' : '個檔案';
     toast(rep.scanned ? `找到 ${rep.scanned} ${what}，新增 ${rep.newWorks.length} 部作品${rep.errors.length ? `；${rep.errors.length} 個讀不出來` : ''}` : `這個資料夾裡沒有找到${KIND[kind]}`,
       rep.errors.length ? { timeout: 9000, action: { label: '看是哪些', run: () => modal(() => h('div', h('h2', '讀不出來的檔案'), h('div.stack', rep.errors.slice(0, 200).map((e) => h('div', { style: { userSelect: 'text', wordBreak: 'break-all', fontSize: '13px' } }, e)))), { wide: true }) } } : {});
     if (kind === 'anime') router.refresh(); else router.go('library', { kind });
-  } catch (e) { done?.(); toastErr(e); }
+  } catch (e) { toastErr(e); } finally { off(); done?.(); }
 }
 
 // ── links ──
@@ -68,20 +67,19 @@ export function addLinkDialog({ workId, url = '', kind } = {}) {
     const drawSeg = () => clear(segBox).append(h('div.seg', ['illustration', 'comic', 'novel'].map((v) => h('button' + (v === k ? '.active' : ''), { onclick: () => { k = v; chosen = true; drawSeg(); } }, KIND[v]))));
     drawSeg();
     inp.oninput = () => { if (!chosen) { k = kindOf(inp.value); drawSeg(); } };
-    const save = async () => {
+    const save = () => busy(ok, async () => {
       if (!inp.value.trim()) return;
-      try {
-        const r = await call('links.add', { url: inp.value.trim(), title: title.value.trim() || undefined, workId, kind: k });
-        close();
-        if (r.existing) toast('這個連結已經在作品庫裡了');
-        if (workId) router.refresh(); else router.go('work', { id: r.workId });
-      } catch (e) { toastErr(e); }
-    };
+      const r = await call('links.add', { url: inp.value.trim(), title: title.value.trim() || undefined, workId, kind: k });
+      close();
+      if (r.existing) toast('這個連結已經在作品庫裡了');
+      if (workId) router.refresh(); else router.go('work', { id: r.workId });
+    });
+    const ok = h('button.btn.primary', { onclick: save }, '儲存');
     for (const i of [inp, title]) i.onkeydown = (e) => { if (e.key === 'Enter' && !e.isComposing) save(); };
     return h('div.stack', h('h2', workId ? '加入官方頁連結' : '存一個連結'), inp, title,
       workId ? null : h('div.row', h('span.muted', '類型'), segBox),
       h('div.muted', { style: { fontSize: '12.5px', lineHeight: 1.7 } }, '支援 Pixiv、X、Pinterest 和其他網站。這裡只記下連結，開啟時用官方網頁（登入一次後會記住），不會自動下載圖片。你自己存下來的圖放進插畫資料夾，Pixiv 檔名會自動對上這個連結。'),
-      h('div.foot', h('button.btn.ghost', { onclick: () => close() }, '取消'), h('button.btn.primary', { onclick: save }, '儲存')));
+      h('div.foot', h('button.btn.ghost', { onclick: () => close() }, '取消'), ok));
   });
 }
 

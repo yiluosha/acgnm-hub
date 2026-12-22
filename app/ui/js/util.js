@@ -135,15 +135,32 @@ export function posterCard(w, { onClick, sub } = {}) {
 }
 
 // ── toast ──
-export function toast(msg, { error = false, action, timeout = 3600 } = {}) {
+/** `busy` adds a spinner; `timeout` 0 keeps it until the returned function is called. */
+export function toast(msg, { error = false, action, timeout = 3600, busy = false } = {}) {
   const root = document.getElementById('toast-root');
-  const el = h('div.toast' + (error ? '.err' : ''), h('span', msg), action ? h('button.btn.sm', { onclick: () => { action.run(); close(); } }, action.label) : null);
+  const el = h('div.toast' + (error ? '.err' : ''), busy ? h('span.spinner') : null, h('span', msg), action ? h('button.btn.sm', { onclick: () => { action.run(); close(); } }, action.label) : null);
   root.append(el);
   const close = () => { el.classList.add('out'); setTimeout(() => el.remove(), 220); };
-  setTimeout(close, timeout);
+  if (timeout) setTimeout(close, timeout);
   return close;
 }
 export const toastErr = (e) => toast(String(e?.message || e), { error: true, timeout: 6000 });
+
+// ── loading, working and error states ──
+/** Run `fn` with `btn` disabled and a spinner over it (same size, so nothing moves). Errors are shown. */
+export async function busy(btn, fn) {
+  if (btn.disabled) return;
+  btn.disabled = true;
+  btn.classList.add('busy');
+  try { return await fn(); } catch (e) { toastErr(e); } finally { btn.disabled = false; btn.classList.remove('busy'); }
+}
+/** Run `fn` with a message on screen if it takes a moment. Errors are shown; the result is undefined then. */
+export async function working(msg, fn) {
+  let done = null;
+  const t = setTimeout(() => { done = toast(msg, { busy: true, timeout: 0 }); }, 300);
+  try { return await fn(); } catch (e) { toastErr(e); } finally { clearTimeout(t); done?.(); }
+}
+export const loadError = (e, retry) => h('div.empty', h('h2', '載入失敗'), h('div', String(e?.message || e)), h('div.actions', h('button.btn', { onclick: retry }, '再試一次')));
 
 // ── layers: open dialogs and menus, topmost last ──
 const layers = [];

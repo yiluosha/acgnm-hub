@@ -1,4 +1,4 @@
-import { h, clear, posterCard, cover, KIND, statusFor, isReading, fmtScore, debounce, toast, toastErr, promptBox } from '../util.js';
+import { h, clear, posterCard, cover, KIND, statusFor, isReading, fmtScore, debounce, toast, toastErr, promptBox, busy, working, loadError } from '../util.js';
 import { call, app, setSetting, can } from '../api.js';
 import { icon } from '../icons.js';
 import { router } from '../router.js';
@@ -16,7 +16,7 @@ export async function renderLibrary(page, params = {}) {
   if (params.doujin !== undefined) state.doujin = params.doujin;
   const allTags = await call('tags.list');
   state.tags = state.tags.filter((id) => allTags.some((t) => t.id === id)); // merged or deleted since
-  const results = h('div');
+  const results = h('div.results-area');
   const art = state.kind === 'illustration';
   let wall = null;
   const titleText = state.kind ? KIND[state.kind] : '作品庫';
@@ -52,18 +52,22 @@ export async function renderLibrary(page, params = {}) {
       isReading(state.kind) && can('links.add') ? h('button.btn', { onclick: () => addLinkDialog({ kind: state.kind }), html: icon('link') + '存連結' }) : null,
       !art && can('works.create') ? h('button.btn', { onclick: newWork, html: icon('plus') + '新增作品' }) : null,
       can('library.addFolder') ? h('button.btn', { onclick: () => addFolderFlow(isReading(state.kind) ? state.kind : 'anime'), html: icon('folder') + '加入資料夾' }) : null,
-      can('library.scan') ? h('button.btn', { onclick: rescan, html: icon('refresh') + '重新掃描' }) : null),
+      can('library.scan') ? scanButton('button.btn', icon('refresh') + '重新掃描') : null),
     h('div.filter-bar', seg, search, status, doujin, fav, sort, h('span.spacer'), sizes, art ? null : viewBtn),
     allTags.length ? tagBar : '',
     results,
   );
 
   const filtered = () => state.query || state.tags.length || state.status || state.favorite || state.doujin != null;
+  let latest = 0;
   async function load() {
+    const my = ++latest;
+    results.classList.add('waiting');
     try {
       // Pictures would drown everything else in "all", but a tag or the favourites are asked for as a whole.
       const notKinds = state.kind || state.tags.length || state.favorite ? [] : ['illustration'];
       const ws = await call('works.list', { filter: { kind: state.kind, notKinds, watchStatus: state.status, doujin: state.doujin, favorite: state.favorite || null, tagIds: state.tags, tagMode: 'all', query: state.query, sort: art && state.sort === 'recent' ? 'added' : state.sort, limit: art ? 20000 : 2000 } });
+      if (my !== latest) return; // typed or clicked on meanwhile
       wall?.stop();
       wall = null;
       clear(results);
@@ -84,7 +88,12 @@ export async function renderLibrary(page, params = {}) {
           h('div.num', w.episodeCount ? `${w.watchedCount}/${w.episodeCount}` : ''),
           h('div.num', { style: { fontWeight: 700 } }, fmtScore(w.score))))));
       }
-    } catch (e) { toastErr(e); }
+    } catch (e) {
+      if (my !== latest) return;
+      wall?.stop();
+      wall = null;
+      clear(results).append(loadError(e, load));
+    } finally { if (my === latest) results.classList.remove('waiting'); }
   }
   await load();
 }
@@ -98,11 +107,19 @@ async function newWork() {
   } catch (e) { toastErr(e); }
 }
 
-async function rescan() {
-  try {
-    const r = await call('library.scan', { markNew: true });
-    toast(`掃描完成：新增 ${r.added} 個檔案${r.newEpisodes.length ? `，其中 ${r.newEpisodes.length} 個是新的集數或卷` : ''}${r.missing ? `，${r.missing} 個檔案已不在原位置` : ''}`);
-    router.refresh();
-  } catch (e) { toastErr(e); }
+let scanning = null; // the scan that is running, whatever started it
+export async function rescan() {
+  if (scanning) return void toast('正在掃描，完成後會通知你。');
+  scanning = working('正在掃描資料夾…', () => call('library.scan', { markNew: true }));
+  const r = await scanning;
+  scanning = null;
+  if (!r) return;
+  toast(`掃描完成（${(r.millis / 1000).toFixed(1)} 秒）：新增 ${r.added} 個檔案${r.newEpisodes.length ? `，其中 ${r.newEpisodes.length} 個是新的集數或卷` : ''}${r.missing ? `，${r.missing} 個檔案已不在原位置` : ''}${r.restored ? `，${r.restored} 個檔案回來了` : ''}${r.errors.length ? `；${r.errors.length} 個讀不出來` : ''}`);
+  router.refresh();
 }
-export { rescan };
+/** Stays busy for the whole scan, also on a page opened after it began. */
+export function scanButton(tag, html) {
+  const btn = h(tag, { onclick: () => busy(btn, rescan), html });
+  if (scanning) busy(btn, () => scanning);
+  return btn;
+}

@@ -1,4 +1,4 @@
-import { h, clear, escapeHtml, cover, posterCard, KIND, REL, ROLE, SEASON_KIND, statusFor, isReading, unitOf, placeText, begun, fmtTime, fmtScore, toast, toastErr, confirmBox, promptBox, modal, menu, phGradient, relTime, readNumber } from '../util.js';
+import { h, clear, escapeHtml, cover, posterCard, KIND, REL, ROLE, SEASON_KIND, statusFor, isReading, unitOf, placeText, begun, fmtTime, fmtScore, toast, toastErr, confirmBox, promptBox, modal, menu, phGradient, relTime, readNumber, busy, working } from '../util.js';
 import { call, coverUrl, can } from '../api.js';
 import { icon } from '../icons.js';
 import { router } from '../router.js';
@@ -192,7 +192,7 @@ function renderSeasons(root, d) {
   const tabs = h('div.season-tabs', d.seasons.map((s, i) => h('button' + (i === idx ? '.active' : ''), { onclick: () => { currentSeason.set(w.id, s.season.id); renderSeasons(root, d); } },
     seasonTitle(s.season), h('span.cnt', s.episodes.length))));
   root.append(h('div.section-head', h('h2', w.kind === 'illustration' ? '圖與連結' : reading ? '卷與話' : '集數'), h('span.spacer'),
-    !can('seasons.add') ? null : reading ? [h('button.btn.sm', { onclick: () => addBook(w, d), html: icon('plus') + '加入檔案' }), h('button.btn.sm', { onclick: () => addLinkDialog({ workId: w.id, kind: w.kind }), html: icon('link') + '加入連結' })] : h('button.btn.sm', { onclick: async () => { const s = await call('seasons.add', { workId: w.id }); currentSeason.set(w.id, s.id); router.refresh(); }, html: icon('plus') + '新增季' })));
+    !can('seasons.add') ? null : reading ? [h('button.btn.sm', { onclick: () => addBook(w, d), html: icon('plus') + '加入檔案' }), h('button.btn.sm', { onclick: () => addLinkDialog({ workId: w.id, kind: w.kind }), html: icon('link') + '加入連結' })] : h('button.btn.sm', { onclick: (e) => busy(e.currentTarget, async () => { const s = await call('seasons.add', { workId: w.id }); currentSeason.set(w.id, s.id); router.refresh(); }), html: icon('plus') + '新增季' })));
   if (!d.seasons.length) {
     root.append(h('div.muted', !can('seasons.add') ? '這裡還沒有東西。' : reading ? '還沒有檔案。把放檔案的資料夾加進作品庫，或在這裡加入單一檔案、官方頁連結。' : '還沒有集數。掃描資料夾、加入追蹤來源，或手動新增一季。'));
     return;
@@ -406,7 +406,7 @@ function editSeason(s) {
 function coverMenu(anchor, w) {
   menu(anchor, [
     { text: '選擇圖片檔…', icon: 'file', run: async () => { try { await call('works.pickCover', { id: w.id }); router.refresh(); } catch (e) { toastErr(e); } } },
-    { text: '從網址下載…', icon: 'link', run: async () => { const u = await promptBox('封面圖片網址', { placeholder: 'https://…' }); if (u) { try { await call('works.setCoverUrl', { id: w.id, url: u }); router.refresh(); } catch (e) { toastErr(e); } } } },
+    { text: '從網址下載…', icon: 'link', run: async () => { const u = await promptBox('封面圖片網址', { placeholder: 'https://…' }); if (u && await working('正在下載封面…', () => call('works.setCoverUrl', { id: w.id, url: u }))) router.refresh(); } },
     w.kind === 'illustration' ? null : { text: '從 AniList 抓資料與封面…', icon: 'sparkle', run: () => anilistDialog(w) },
     w.cover ? { text: '移除封面', icon: 'x', run: async () => { await call('works.update', { id: w.id, patch: { cover: '' } }); router.refresh(); } } : null,
   ]);
@@ -426,7 +426,7 @@ function workMenu(anchor, w, d) {
     { text: '設定世界觀', icon: 'universe', run: () => universeDialog(w, d) },
     '-',
     { text: '把另一部作品合併進來…', icon: 'merge', run: () => modal(workPicker({ exclude: w.id, title: `合併到「${w.title}」`, extra: h('div.muted', { style: { marginBottom: '10px' } }, '選中的作品的季、集數、tag、留言會移到這裡，然後刪除那一筆。'), onPick: async (o) => {
-      if (await confirmBox(`把「${o.title}」合併到「${w.title}」？`, null, { ok: '合併' })) { await call('works.merge', { into: w.id, from: o.id }); router.refresh(); }
+      if (await confirmBox(`把「${o.title}」合併到「${w.title}」？`, null, { ok: '合併' })) { await working('正在合併…', () => call('works.merge', { into: w.id, from: o.id })); router.refresh(); }
     } }), { wide: true }) },
     { text: '刪除作品', icon: 'trash', danger: true, run: async () => {
       if (await confirmBox(`刪除「${w.title}」？`, '作品庫裡的紀錄、評分和留言會刪除；檔案不會刪除。', { danger: true, ok: '刪除' })) { await call('works.delete', { id: w.id }); router.back(); }

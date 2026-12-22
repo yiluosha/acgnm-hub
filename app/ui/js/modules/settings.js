@@ -1,9 +1,10 @@
-import { h, clear, toast, toastErr, confirmBox, readNumber, STATUS, KIND } from '../util.js';
+import { h, clear, toast, toastErr, confirmBox, readNumber, busy, STATUS, KIND } from '../util.js';
 import { call, app, bus, setSetting } from '../api.js';
 import { icon } from '../icons.js';
 import { router } from '../router.js';
 import { ACTIONS, SCOPES, keysFor, prettyKey, keyOf, clashes, record } from '../shortcuts.js';
 import { addFolderFlow } from './shelf.js';
+import { scanButton } from './library.js';
 import { applyTheme } from '../main.js';
 import { renderShare } from './share.js';
 
@@ -57,12 +58,6 @@ export async function renderSettings(page, params = {}) {
     return i;
   };
   const select = (key, options) => { const el = h('select.select', { onchange: () => setSetting(key, el.value) }, options.map(([k, l]) => h('option', { value: k, selected: s[key] === k }, l))); return el; };
-  const scanNow = async () => {
-    try {
-      const r = await call('library.scan', { markNew: true });
-      toast(`掃描完成（${(r.millis / 1000).toFixed(1)} 秒）：新增 ${r.added} 個檔案${r.missing ? `，${r.missing} 個檔案不見了` : ''}${r.restored ? `，${r.restored} 個檔案回來了` : ''}`);
-    } catch (e) { toastErr(e); }
-  };
   const row = (label, desc, control) => h('div.setting', h('div.lbl', h('div', label), desc ? h('div.d', desc) : null), control);
   const group = (title, ...rows) => h('div.setting-group', h('h2', title), h('div', rows.filter(Boolean)));
 
@@ -73,7 +68,7 @@ export async function renderSettings(page, params = {}) {
         h('button.btn.sm', { onclick: () => call('system.openPath', { path: f }) }, '開啟'),
         h('button.btn.sm.danger', { onclick: async () => { if (await confirmBox('從作品庫移除這個資料夾？', '不會刪除任何檔案，也不會刪除已建立的作品。', { ok: '移除' })) { await call('library.removeFolder', { path: f }); router.refresh(); } } }, '移除')))),
       row(folders.length ? '再加一個資料夾' : '還沒有資料夾', '我會依檔名整理成作品、季與集數。子資料夾名稱（如「Season 2」）也會參考。', h('button.btn.primary.sm', { onclick: () => addFolderFlow('anime'), html: icon('folder') + '加入資料夾' })),
-      row('重新掃描', '已經認得的檔案不會重新分析，只找新增、刪除和移回來的檔案。', h('button.btn.sm', { onclick: () => scanNow() }, '立即掃描')),
+      row('重新掃描', '已經認得的檔案不會重新分析，只找新增、刪除和移回來的檔案。', scanButton('button.btn.sm', '立即掃描')),
     ), group('漫畫、小說、插畫資料夾',
       ...(s['reader.folders'] || []).map((f) => row(f.path, [KIND[f.kind], f.kind === 'illustration' ? (f.group === 'folder' ? '每個資料夾一組' : { artist: '子資料夾是繪師', tag: '子資料夾是 tag' }[f.sub] || '每張圖一件') : null].filter(Boolean).join(' · '), h('div.row',
         h('button.btn.sm', { onclick: () => call('system.openPath', { path: f.path }) }, '開啟'),
@@ -210,8 +205,8 @@ export async function renderSettings(page, params = {}) {
       ...ps.map((p) => row(p.name, [p.note, [p.canList && '可讀清單', p.canSearch && '可搜尋', p.canDownload && '可下載'].filter(Boolean).join('、')].filter(Boolean).join(' · '), h('span.badge', p.id)))),
       group('Plugin（接任意線上片源）',
         row('Plugin 資料夾', '把 plugin 放進下列任一資料夾，每個 plugin 一個子資料夾，含 plugin.json。格式見 docs/PLUGINS.md。', h('div', (info.pluginDirs || []).map((d) => h('div.row', { style: { fontSize: '12px' } }, h('span.grow.ellipsis', d), h('button.btn.sm', { onclick: () => call('system.openPath', { path: d }).catch(() => toast('資料夾還不存在，請先建立它')) }, '開啟'))))),
-        row('更新 yt-dlp', 'YouTube 等網站常改版，播放失敗時先更新 yt-dlp。', h('button.btn.sm', { onclick: async (e) => { e.target.disabled = true; try { toast(await call('tools.updateYtdlp') || '已是最新版'); } catch (er) { toastErr(er); } e.target.disabled = false; } }, '檢查更新')),
-        row('重新載入 plugin', null, h('button.btn.sm', { onclick: async () => { const r = await call('providers.reload'); toast(`載入了 ${r.length} 個片源`); router.refresh(); } }, '重新載入')),
+        row('更新 yt-dlp', 'YouTube 等網站常改版，播放失敗時先更新 yt-dlp。', h('button.btn.sm', { onclick: (e) => busy(e.currentTarget, async () => toast(await call('tools.updateYtdlp') || '已是最新版')) }, '檢查更新')),
+        row('重新載入 plugin', null, h('button.btn.sm', { onclick: (e) => busy(e.currentTarget, async () => { const r = await call('providers.reload'); toast(`載入了 ${r.length} 個片源`); router.refresh(); }) }, '重新載入')),
       ));
   }
   if (active === 'about') {
