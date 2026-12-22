@@ -73,14 +73,15 @@ export function novelView(host) {
     clear(art);
     const p = host.pair();
     if (d.rows) {
-      const [la, lb] = p ? [text.lang, p.lang] : [null, null];
+      // In a file with both languages, paragraphs on this side are Japanese even without kana.
+      const la = ([, b]) => (p ? text.lang : typeof b === 'string' || b.k === 'p' ? 'ja' : null), lb = p?.lang;
       for (const r of d.rows) {
-        const row = h('div.rd-row', h('div.a', r.a.map((x) => block(x, la, mediaId))), h('div.b', r.b.map((x) => block(x, lb, p?.id ?? mediaId))));
+        const row = h('div.rd-row', h('div.a', r.a.map((x) => block(x, la(x), mediaId))), h('div.b', r.b.map((x) => block(x, lb, p?.id ?? mediaId))));
         if (!r.a.length) row.classList.add('only-b');
         if (!r.b.length) row.classList.add('only-a');
         art.append(row);
       }
-    } else for (const b of d.blocks) art.append(block(b, text.lang, mediaId));
+    } else for (const b of d.blocks) art.append(block(b, text.mixed ? null : text.lang, mediaId));
     if (!art.firstChild) art.append(h('p.muted', '（這一段是空的）'));
     const next = chapters[k + 1];
     art.append(h('div.rd-tail', next
