@@ -68,6 +68,7 @@ export async function renderLibrary(page, params = {}) {
       const notKinds = state.kind || state.tags.length || state.favorite ? [] : ['illustration'];
       const ws = await call('works.list', { filter: { kind: state.kind, notKinds, watchStatus: state.status, doujin: state.doujin, favorite: state.favorite || null, tagIds: state.tags, tagMode: 'all', query: state.query, sort: art && state.sort === 'recent' ? 'added' : state.sort, limit: art ? 20000 : 2000 } });
       if (my !== latest) return; // typed or clicked on meanwhile
+      const keep = wall?.selection();
       wall?.stop();
       wall = null;
       clear(results);
@@ -77,7 +78,7 @@ export async function renderLibrary(page, params = {}) {
         return;
       }
       results.append(h('div.muted', { style: { margin: '0 0 12px', fontSize: '12.5px' } }, `${ws.length} ${art ? '張' : '部'}`));
-      if (art) { wall = artWall(ws, { size: app.settings['ui.cardSize'] || 'm', reload: load }); results.append(wall); return; }
+      if (art) { wall = artWall(ws, { size: app.settings['ui.cardSize'] || 'm', reload: load, keep }); results.append(wall); return; }
       if (state.view === 'grid') {
         results.append(h('div.poster-grid.' + (app.settings['ui.cardSize'] || 'm'), ws.map((w) => posterCard(w, { onClick: () => router.go('work', { id: w.id }) }))));
       } else {

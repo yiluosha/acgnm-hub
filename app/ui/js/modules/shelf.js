@@ -103,12 +103,13 @@ export function artItem(w, { onClick, tick = false } = {}) {
 }
 export const artRow = (ws) => h('div.art-row', ws.map((w) => artItem(w, { onClick: () => openArt(w, ws) })));
 
-/** A wall of pictures that fills in as it is scrolled, with a mode to change many at once. */
-export function artWall(ws, { size = 'm', reload }) {
+/** A wall of pictures that fills in as it is scrolled, with a mode to change many at once.
+ *  `keep`: the `selection()` of the wall this one replaces. */
+export function artWall(ws, { size = 'm', reload, keep }) {
   const root = h('div');
   const wall = h('div.art-wall.' + size);
   const end = h('div', { style: { height: '1px' } });
-  const picked = new Set();
+  const picked = new Set(keep && ws.filter((w) => keep.picked.has(w.id)).map((w) => w.id));
   const STEP = 80;
   let shown = 0, selecting = false, anchor = null;
   const items = [];
@@ -134,7 +135,10 @@ export function artWall(ws, { size = 'm', reload }) {
 
   const bar = h('div.bulk-bar.hidden');
   const run = async (args, done) => {
-    try { await call('works.bulk', { ids: [...picked], ...args }); toast(done); picked.clear(); await reload(); } catch (e) { toastErr(e); }
+    bar.inert = true;
+    const ok = await working('處理中…', () => call('works.bulk', { ids: [...picked], ...args }).then(() => true));
+    bar.inert = false;
+    if (ok) { toast(done); reload(); } // the new wall takes over the selection
   };
   const drawBar = () => {
     const n = picked.size, off = n ? null : true;
@@ -154,10 +158,12 @@ export function artWall(ws, { size = 'm', reload }) {
     if (!on) { ws.forEach((_, i) => picked.has(ws[i].id) && set(i, false)); picked.clear(); }
     drawBar();
   }
-  more();
+  do more(); while (keep && shown < Math.min(keep.shown, ws.length));
   root.append(wall, end, bar);
+  if (keep) select(true);
   io.observe(end);
   root.select = () => select(!selecting);
+  root.selection = () => (selecting ? { picked, shown } : null);
   root.stop = () => io.disconnect();
   return root;
 }
