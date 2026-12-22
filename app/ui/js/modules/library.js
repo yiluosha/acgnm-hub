@@ -116,6 +116,7 @@ export async function rescan() {
   scanning = null;
   if (!r) return;
   toast(`掃描完成（${(r.millis / 1000).toFixed(1)} 秒）：新增 ${r.added} 個檔案${r.newEpisodes.length ? `，其中 ${r.newEpisodes.length} 個是新的集數或卷` : ''}${r.missing ? `，${r.missing} 個檔案已不在原位置` : ''}${r.restored ? `，${r.restored} 個檔案回來了` : ''}${r.errors.length ? `；${r.errors.length} 個讀不出來` : ''}`);
+  if (r.errors.length) toastErr(r.errors.slice(0, 3).join('\n'));
   router.refresh();
 }
 /** Stays busy for the whole scan, also on a page opened after it began. */
