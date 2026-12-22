@@ -79,14 +79,21 @@ export const ACTIONS = [
   ['focusSearch', '搜尋作品庫', ['Ctrl+f', '/'], 'global'],
 ];
 
+/** Keys that are no shortcut by themselves: held with another one, or taken by an input method. */
+const NOT_ALONE = ['Shift', 'Control', 'Alt', 'AltGraph', 'Meta', 'CapsLock', 'NumLock', 'ScrollLock', 'Dead', 'Process', 'Unidentified'];
+
+/** "Ctrl+Shift+n", ">" or "N"; '' while only Shift, Ctrl or Alt is held. */
 export function keyOf(e) {
+  if (NOT_ALONE.includes(e.key)) return '';
   const named = e.key.length > 1;
   const parts = [];
   if (e.ctrlKey || e.metaKey) parts.push('Ctrl');
   if (e.altKey) parts.push('Alt');
-  if (named && e.shiftKey) parts.push('Shift');
+  // Without Ctrl or Alt the character itself says it: N, >.
+  const letter = e.key.toLowerCase() !== e.key.toUpperCase();
+  if (e.shiftKey && (named || (letter && (e.ctrlKey || e.metaKey || e.altKey)))) parts.push('Shift');
   let k = e.key;
-  if (!named && (e.ctrlKey || e.altKey)) k = k.toLowerCase();
+  if (!named && parts.length) k = k.toLowerCase();
   parts.push(k);
   return parts.join('+');
 }
@@ -105,6 +112,13 @@ export function keysFor(id) {
   return over[id] || (a ? a[2] : []);
 }
 
+/** Other actions that use one of `keys` where `id` would: in its own scope, or in one that is active together with it. */
+export function clashes(id, keys) {
+  const scope = ACTIONS.find((a) => a[0] === id)[3];
+  return ACTIONS.filter(([x, , , sc]) => x !== id && (sc === scope || sc === 'global' || scope === 'global') && keysFor(x).some((k) => keys.includes(k)))
+    .map(([x, label, , sc]) => ({ id: x, label, scope: sc, same: sc === scope }));
+}
+
 export const prettyKey = (k) =>
   k === ' ' ? 'Space' : k.replace('Arrow', '').replace('Left', '←').replace('Right', '→').replace('Up', '↑').replace('Down', '↓').replace('Escape', 'Esc').replace('Backspace', '⌫');
 
@@ -117,8 +131,13 @@ export function setPlayerActive(fn) { playerActive = fn; }
 let readerActive = () => false;
 export function setReaderActive(fn) { readerActive = fn; }
 
+let recorder = null;
+/** Hand every key press to `fn` instead of the shortcuts, until called again with null. */
+export function record(fn) { recorder = fn; }
+
 export function install() {
   window.addEventListener('keydown', (e) => {
+    if (recorder) { e.preventDefault(); e.stopPropagation(); recorder(e); return; }
     const t = e.target;
     const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
     if (document.querySelector('#overlay-root .backdrop')) return; // dialogs handle their own keys

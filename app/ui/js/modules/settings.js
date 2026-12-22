@@ -1,14 +1,41 @@
 import { h, clear, toast, toastErr, confirmBox, readNumber, STATUS, KIND } from '../util.js';
-import { call, app, setSetting } from '../api.js';
+import { call, app, bus, setSetting } from '../api.js';
 import { icon } from '../icons.js';
 import { router } from '../router.js';
-import { ACTIONS, SCOPES, keysFor, prettyKey, keyOf } from '../shortcuts.js';
+import { ACTIONS, SCOPES, keysFor, prettyKey, keyOf, clashes, record } from '../shortcuts.js';
 import { addFolderFlow } from './shelf.js';
 import { applyTheme } from '../main.js';
 import { renderShare } from './share.js';
 
 const SECTIONS = [['library', '作品庫'], ['player', '播放'], ['reader', '閱讀'], ['tracker', '追蹤新集數'], ['share', '平板與區網分享'], ['look', '外觀'], ['keys', '快捷鍵'], ['sources', '片源與 Plugin'], ['about', '關於']];
 let active = 'library';
+
+let stopRecording = null;
+/** Wait for one key or combination. Escape, a click, leaving the page or the window ends it. */
+function recordKey(btn, onKey) {
+  const text = btn.textContent;
+  btn.textContent = '請按鍵…（Esc 取消）';
+  const stop = () => {
+    record(null);
+    offRoute();
+    window.removeEventListener('mousedown', stop, true);
+    window.removeEventListener('blur', stop);
+    btn.textContent = text;
+    stopRecording = null;
+  };
+  stopRecording?.();
+  stopRecording = stop;
+  const offRoute = bus.on('route', stop);
+  window.addEventListener('mousedown', stop, true);
+  window.addEventListener('blur', stop);
+  record((e) => {
+    if (e.key === 'Escape') return stop();
+    const k = e.repeat ? '' : keyOf(e);
+    if (!k) return; // Shift, Ctrl or Alt so far: the rest of the combination follows
+    stop();
+    onKey(k);
+  });
+}
 
 export async function renderSettings(page, params = {}) {
   if (params.section) active = params.section;
@@ -141,27 +168,41 @@ export async function renderSettings(page, params = {}) {
   if (active === 'keys') {
     const box = h('div.card', { style: { overflow: 'hidden' } });
     const over = { ...(s.shortcuts || {}) };
+    /** `keys` null = back to the defaults. A key does one thing per scope, so it is taken from the action that had it. */
+    const assign = async (id, keys) => {
+      const [, label, defaults, scope] = ACTIONS.find((a) => a[0] === id);
+      const want = keys || defaults;
+      const found = clashes(id, want);
+      const taken = found.filter((c) => c.same);
+      const shared = keys ? found.filter((c) => !c.same) : []; // the defaults overlap on purpose
+      if (taken.length || shared.length) {
+        const names = (cs) => cs.map((c) => `「${c.label}」`).join('、');
+        const text = [
+          taken.length ? `${names(taken)}正在用這個鍵。改給「${label}」之後，原本的動作就不能再用它。` : '',
+          shared.length ? (scope === 'global' ? `${shared.map((c) => `${SCOPES[c.scope]}的「${c.label}」`).join('、')}也用這個鍵，那時會以它為準。` : `全域的${names(shared)}也用這個鍵，${SCOPES[scope]}會以「${label}」為準。`) : '',
+        ].filter(Boolean).join('');
+        const which = keys && keys.length === 1 ? prettyKey(keys[0]) : '這些按鍵';
+        if (!(await confirmBox(`${which} 已經有別的作用`, text, { ok: '還是要用' }))) return;
+      }
+      for (const c of taken) over[c.id] = keysFor(c.id).filter((k) => !want.includes(k));
+      if (keys) over[id] = keys; else delete over[id];
+      try { await setSetting('shortcuts', over); } catch (e) { toastErr(e); }
+      router.refresh();
+    };
     for (const [id, label, defaults, scope] of ACTIONS) {
       const ks = keysFor(id);
-      const kbds = h('div.row', ks.map((k) => h('kbd', prettyKey(k))));
-      const rec = h('button.btn.sm', { onclick: () => {
-        rec.textContent = '請按鍵…';
-        const onKey = async (e) => {
-          e.preventDefault(); e.stopPropagation();
-          window.removeEventListener('keydown', onKey, true);
-          if (e.key === 'Escape') { rec.textContent = '修改'; return; }
-          const k = keyOf(e);
-          over[id] = [k];
-          await setSetting('shortcuts', over);
-          router.refresh();
-        };
-        window.addEventListener('keydown', onKey, true);
-      } }, '修改');
-      const reset = over[id] ? h('button.btn.sm.ghost', { onclick: async () => { delete over[id]; await setSetting('shortcuts', over); router.refresh(); } }, '還原') : h('span');
+      const kbds = h('div.row', ks.length ? ks.map((k) => h('kbd', prettyKey(k))) : h('span.muted', '沒有按鍵'));
+      const rec = h('button.btn.sm', { onclick: () => recordKey(rec, (k) => {
+        if (id !== 'seekPercent') return assign(id, [k]);
+        // One key per tenth: the digit pressed stands for all ten.
+        if (!/(^|\+)\d$/.test(k)) return toast('這個功能要用數字鍵，可以加 Ctrl 或 Alt', { error: true });
+        assign(id, defaults.map((n) => k.slice(0, -1) + n));
+      }) }, '修改');
+      const reset = over[id] ? h('button.btn.sm.ghost', { onclick: () => assign(id, null) }, '還原') : h('span');
       box.append(h('div.shortcut-row', h('div', label, h('span.muted', { style: { fontSize: '11.5px', marginLeft: '8px' } }, SCOPES[scope])), kbds, h('div.row', rec, reset)));
     }
     body.append(h('div.setting-group', h('div.row', h('h2.grow', '快捷鍵'), h('button.btn.sm', { onclick: async () => { await setSetting('shortcuts', {}); router.refresh(); } }, '全部還原')),
-      h('div.muted', { style: { margin: '6px 0 12px', fontSize: '12.5px' } }, '預設參考 YouTube。Shift+. 就是 >，Shift+N 就是 N。'), box));
+      h('div.muted', { style: { margin: '6px 0 12px', fontSize: '12.5px' } }, '預設參考 YouTube。Shift+. 就是 >，Shift+N 就是 N。按「修改」後按下按鍵或組合鍵，例如 Ctrl+Shift+N。'), box));
   }
   if (active === 'sources') {
     const ps = await call('providers.list');
