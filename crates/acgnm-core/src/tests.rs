@@ -179,3 +179,25 @@ fn auto_watch_status() {
     s.save_progress(m1, 10.0, Some(1440.0)).unwrap();
     assert_eq!(s.get_work(w.id).unwrap().watch_status, "plan");
 }
+
+#[test]
+fn null_clears_a_field_and_absent_keeps_it() {
+    use serde_json::json;
+    let s = store();
+    let w = s.create_work("anime", "A").unwrap();
+    let se = s.add_season(w.id, Some(1), "", "tv").unwrap();
+    let call = |m: &str, a| crate::api::dispatch(&s, m, &a).unwrap().unwrap();
+    let u = s.create_universe("U").unwrap();
+    call("works.update", json!({ "id": w.id, "patch": { "year": 2020, "universeId": u.id } }));
+    let r = call("works.update", json!({ "id": w.id, "patch": { "favorite": true } }));
+    assert_eq!((r["year"].as_i64(), r["universeId"].as_i64()), (Some(2020), Some(u.id)));
+    let r = call("works.update", json!({ "id": w.id, "patch": { "year": null, "universeId": null } }));
+    assert!(r["year"].is_null() && r["universeId"].is_null(), "{r}");
+
+    call("seasons.update", json!({ "id": se.id, "patch": { "year": 2021, "skipIntroStart": 1.5, "skipIntroEnd": 90, "skipOutroStart": 1300 } }));
+    let r = call("seasons.update", json!({ "id": se.id, "patch": { "title": "x" } }));
+    assert_eq!((r["year"].as_i64(), r["skipIntroEnd"].as_f64()), (Some(2021), Some(90.0)));
+    call("seasons.update", json!({ "id": se.id, "patch": { "year": null, "skipIntroStart": null, "skipIntroEnd": null, "skipOutroStart": null } }));
+    let x = s.get_season(se.id).unwrap();
+    assert_eq!((x.year, x.skip_intro_start, x.skip_intro_end, x.skip_outro_start), (None, None, None, None));
+}

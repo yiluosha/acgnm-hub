@@ -1,5 +1,5 @@
 use crate::anchors::Anchor;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub const WORK_KINDS: &[&str] = &["anime", "movie", "comic", "novel", "illustration", "game", "other"];
 /// `inbox` (待整理) = arrived in the library, not decided yet. `plan` (想看) = decided to watch.
@@ -49,6 +49,12 @@ pub struct Work {
     pub updated_at: i64,
 }
 
+/// For patch fields that can be emptied: null is `Some(None)` (clear it), an absent field stays `None`
+/// (leave it alone). Serde alone reads both as `None`.
+fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
+    Option::deserialize(d).map(Some)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct WorkPatch {
@@ -56,11 +62,13 @@ pub struct WorkPatch {
     pub title: Option<String>,
     pub title_native: Option<String>,
     pub title_alt: Option<Vec<String>>,
+    #[serde(deserialize_with = "nullable")]
     pub year: Option<Option<i64>>,
     pub synopsis: Option<String>,
     pub cover: Option<String>,
     pub watch_status: Option<String>,
     pub favorite: Option<bool>,
+    #[serde(deserialize_with = "nullable")]
     pub universe_id: Option<Option<i64>>,
     pub external_ids: Option<serde_json::Value>,
 }
@@ -134,10 +142,14 @@ pub struct SeasonPatch {
     pub number: Option<i64>,
     pub title: Option<String>,
     pub kind: Option<String>,
+    #[serde(deserialize_with = "nullable")]
     pub year: Option<Option<i64>>,
     pub sort_order: Option<i64>,
+    #[serde(deserialize_with = "nullable")]
     pub skip_intro_start: Option<Option<f64>>,
+    #[serde(deserialize_with = "nullable")]
     pub skip_intro_end: Option<Option<f64>>,
+    #[serde(deserialize_with = "nullable")]
     pub skip_outro_start: Option<Option<f64>>,
 }
 
