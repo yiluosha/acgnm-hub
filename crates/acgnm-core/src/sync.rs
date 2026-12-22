@@ -507,6 +507,7 @@ impl Store {
         if newest > now() * 1000 + MAX_AHEAD_MS {
             bail!("另一台裝置的時間比這台快超過一天，請先校正兩台裝置的時間再同步");
         }
+        let covers = self.cover_files()?;
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("UPDATE sync_state SET applying=1, clock=max(clock, ?1)", [newest])?;
         let me = self.sync_device()?;
@@ -530,6 +531,9 @@ impl Store {
         }
         tx.execute("UPDATE sync_state SET applying=0", [])?;
         tx.commit()?;
+        for c in covers.difference(&self.cover_files()?) {
+            self.drop_cover(c);
+        }
         Ok(rep)
     }
 

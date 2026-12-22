@@ -4,7 +4,8 @@ use crate::model::*;
 use crate::parse::title_key;
 use anyhow::{anyhow, bail, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 /// User-adjustable library behaviour (from settings; no database columns).
 #[derive(Debug, Clone)]
@@ -72,6 +73,9 @@ fn score_from_db(v: Option<i64>) -> Option<f64> {
 pub struct Store {
     pub conn: Connection,
     pub rules: Rules,
+    /// Folder of the pictures that `works.cover` = "cover/<file>" names. When set, a file is deleted as soon
+    /// as the last work using it is gone or has another cover.
+    pub covers_dir: Option<PathBuf>,
 }
 
 const WORK_COLS: &str = "w.id, w.kind, w.title, w.title_native, w.title_alt, w.year, w.synopsis, w.cover, w.watch_status, w.favorite, w.universe_id, w.external_ids, w.created_at, w.updated_at, w.doujin, w.reader";
@@ -252,7 +256,7 @@ pub fn fmt_num(n: f64) -> String {
 
 impl Store {
     pub fn new(conn: Connection) -> Self {
-        Store { conn, rules: Rules::default() }
+        Store { conn, rules: Rules::default(), covers_dir: None }
     }
 
     // ───────────────────────── works ─────────────────────────
@@ -278,6 +282,7 @@ impl Store {
 
     pub fn update_work(&self, id: i64, p: &WorkPatch) -> Result<Work> {
         let mut w = self.get_work(id)?;
+        let old_cover = w.cover.clone();
         if let Some(v) = &p.kind {
             if !WORK_KINDS.contains(&v.as_str()) {
                 bail!("未知的作品類型 {v}");
@@ -313,10 +318,38 @@ impl Store {
             ],
         )?;
         self.refresh_work_keys(id)?;
+        if w.cover != old_cover {
+            self.drop_cover(&old_cover);
+        }
         self.get_work(id)
     }
 
+    /// Delete a cover's file unless a work still uses it. Only plain names in the covers folder: `cover` can
+    /// also be a page of a comic ("thumb/…"), and a synced one may be anything.
+    pub(crate) fn drop_cover(&self, cover: &str) {
+        let (Some(dir), Some(name)) = (&self.covers_dir, cover.strip_prefix("cover/")) else { return };
+        if name.is_empty() || name.contains(['/', '\\', ':']) || name.contains("..") {
+            return;
+        }
+        // Windows file names ignore case.
+        let used = self.conn.query_row("SELECT EXISTS (SELECT 1 FROM works WHERE cover=?1 COLLATE NOCASE)", [cover], |r| r.get(0)).unwrap_or(true);
+        if !used {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+    }
+
+    /// All covers that name a file, to find out afterwards which ones a bigger change left unused.
+    pub(crate) fn cover_files(&self) -> Result<HashSet<String>> {
+        if self.covers_dir.is_none() {
+            return Ok(HashSet::new());
+        }
+        let mut st = self.conn.prepare("SELECT DISTINCT cover FROM works WHERE cover LIKE 'cover/%'")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn delete_work(&self, id: i64) -> Result<()> {
+        let cover: Option<String> = self.conn.query_row("SELECT cover FROM works WHERE id=?1", [id], |r| r.get(0)).optional()?;
         let tx = self.conn.unchecked_transaction()?;
         // Keep media rows (and their progress) but detach them; drop comments/ratings tied to this work's tree.
         tx.execute(
@@ -334,6 +367,7 @@ impl Store {
         self.hide_media("work", id)?;
         tx.execute("DELETE FROM works WHERE id=?1", [id])?;
         tx.commit()?;
+        self.drop_cover(&cover.unwrap_or_default());
         Ok(())
     }
 
@@ -363,8 +397,10 @@ impl Store {
         if into == from {
             bail!("不能把作品合併到自己");
         }
+        let cover = self.get_work(from)?.cover;
         let tx = self.conn.unchecked_transaction()?;
         self.merge_seasons(into, from)?;
+        tx.execute("UPDATE works SET cover=?2 WHERE id=?1 AND cover=''", params![into, cover])?;
         tx.execute("INSERT OR IGNORE INTO work_tags (work_id, tag_id) SELECT ?1, tag_id FROM work_tags WHERE work_id=?2", params![into, from])?;
         tx.execute("INSERT OR IGNORE INTO work_creators (work_id, creator_id, role) SELECT ?1, creator_id, role FROM work_creators WHERE work_id=?2", params![into, from])?;
         tx.execute("INSERT OR IGNORE INTO relations (from_work, to_work, kind) SELECT ?1, to_work, kind FROM relations WHERE from_work=?2 AND to_work<>?1", params![into, from])?;
@@ -384,6 +420,7 @@ impl Store {
         tx.execute("DELETE FROM works WHERE id=?1", [from])?;
         self.refresh_auto_status(into)?;
         tx.commit()?;
+        self.drop_cover(&cover);
         Ok(())
     }
 

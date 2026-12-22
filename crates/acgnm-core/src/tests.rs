@@ -393,3 +393,59 @@ fn merging_books_joins_volumes_and_language_versions_only() {
     s.merge_works(ja, other).unwrap();
     assert_eq!(count(ja), [2], "another book stays its own");
 }
+
+#[test]
+fn a_cover_file_goes_with_its_last_user() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("covers");
+    std::fs::create_dir(&dir).unwrap();
+    let mut s = store();
+    s.covers_dir = Some(dir.clone());
+    let put = |n: &str| std::fs::write(dir.join(n), b"x").unwrap();
+    let files = || {
+        let mut v: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    };
+    ["1.jpg", "2.jpg", "3.jpg", "mine.jpg"].into_iter().for_each(put);
+    std::fs::write(t.path().join("library.db"), b"x").unwrap();
+    let work = |title: &str, c: &str| {
+        let w = s.create_work("anime", title).unwrap().id;
+        s.update_work(w, &WorkPatch { cover: Some(c.into()), ..Default::default() }).unwrap();
+        w
+    };
+    let cover = |w: i64, c: &str| drop(s.update_work(w, &WorkPatch { cover: Some(c.into()), ..Default::default() }).unwrap());
+    let (a, b) = (work("a", "cover/1.jpg"), work("b", "cover/1.jpg"));
+    cover(a, "cover/2.jpg");
+    assert_eq!(files(), ["1.jpg", "2.jpg", "3.jpg", "mine.jpg"], "b still uses 1");
+    cover(b, "cover/3.jpg");
+    assert_eq!(files(), ["2.jpg", "3.jpg", "mine.jpg"]);
+    s.update_work(b, &WorkPatch { favorite: Some(true), ..Default::default() }).unwrap();
+    cover(b, "cover/3.jpg"); // the same file written again
+    assert_eq!(files(), ["2.jpg", "3.jpg", "mine.jpg"]);
+    // Merging into a work without a cover hands the picture on.
+    let c = s.create_work("anime", "c").unwrap().id;
+    s.merge_works(c, b).unwrap();
+    assert_eq!(s.get_work(c).unwrap().cover, "cover/3.jpg");
+    assert_eq!(files(), ["2.jpg", "3.jpg", "mine.jpg"]);
+    s.merge_works(c, a).unwrap();
+    assert_eq!(files(), ["3.jpg", "mine.jpg"]);
+    s.delete_work(c).unwrap();
+    assert_eq!(files(), ["mine.jpg"]);
+    // Nothing outside the folder, whatever a synced row says.
+    for bad in ["cover/../library.db", "cover/..\\library.db", "thumb/x/0", "cover/"] {
+        s.delete_work(work("bad", bad)).unwrap();
+    }
+    assert!(t.path().join("library.db").exists() && dir.exists());
+    // Replaced or deleted on another device.
+    ["4.jpg", "5.jpg"].into_iter().for_each(put);
+    let (x, y) = (work("x", "cover/4.jpg"), work("y", "cover/5.jpg"));
+    let other = store();
+    other.sync_apply(&s.sync_export(0).unwrap()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    other.update_work(other.find_work_by_title("x").unwrap().unwrap(), &WorkPatch { cover: Some(String::new()), ..Default::default() }).unwrap();
+    other.delete_work(other.find_work_by_title("y").unwrap().unwrap()).unwrap();
+    s.sync_apply(&other.sync_export(0).unwrap()).unwrap();
+    assert!(s.get_work(x).unwrap().cover.is_empty() && s.get_work(y).is_err());
+    assert_eq!(files(), ["mine.jpg"]);
+}
