@@ -92,6 +92,7 @@ pub fn scan_folders(store: &Store, roots: &[PathBuf], mark_new: bool) -> Result<
 struct Known {
     id: i64,
     missing: bool,
+    /// In an episode, or removed from the library by the user: nothing to file.
     filed: bool,
 }
 
@@ -104,7 +105,7 @@ pub fn scan_with(store: &Store, roots: &[PathBuf], opt: &ScanOptions) -> Result<
     let mut rep = ScanReport::default();
     let mut seen: HashSet<String> = HashSet::new();
     let known: HashMap<String, Known> = {
-        let mut st = store.conn.prepare("SELECT id, uri, missing, episode_id IS NOT NULL FROM media WHERE source='local' AND format=''")?;
+        let mut st = store.conn.prepare("SELECT id, uri, missing, episode_id IS NOT NULL OR hidden=1 FROM media WHERE source='local' AND format=''")?;
         let rows = st.query_map([], |r| {
             Ok((r.get::<_, String>(1)?, Known { id: r.get(0)?, missing: r.get::<_, i64>(2)? != 0, filed: r.get::<_, i64>(3)? != 0 }))
         })?;
@@ -380,6 +381,38 @@ mod tests {
         let (_, removed) = store.clean_missing(Some(fr.id)).unwrap();
         assert_eq!(removed, 1, "episode 1 (untouched) removed, episode 2 (watched) kept");
         assert_eq!(store.work_detail(fr.id).unwrap().seasons[0].episodes.len(), before - 1);
+    }
+
+    #[test]
+    fn deleted_things_stay_away_until_asked_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        for n in 1..=3 {
+            touch(&r.join("Show").join(format!("[G] Some Show - {n:02}.mkv")));
+            touch(&r.join("Show").join(format!("[G] Some Show S2 - {n:02}.mkv")));
+        }
+        touch(&r.join("Other").join("[G] Other - 01.mkv"));
+        let s = Store::new(db::open_memory().unwrap());
+        let scan = || scan_folders(&s, &[r.to_path_buf()], true).unwrap().added;
+        let file = |p: &str| s.media_by_uri(&r.join("Show").join(p).to_string_lossy()).unwrap().unwrap();
+        assert_eq!(scan(), 7);
+        s.save_progress(file("[G] Some Show - 01.mkv").id, 600.0, Some(1440.0)).unwrap();
+        s.delete_episode(file("[G] Some Show - 01.mkv").episode_id.unwrap()).unwrap();
+        s.delete_season(s.get_episode(file("[G] Some Show S2 - 01.mkv").episode_id.unwrap()).unwrap().season_id).unwrap();
+        s.delete_work(s.find_work_by_title("Other").unwrap().unwrap()).unwrap();
+        assert_eq!(scan(), 0);
+        assert_eq!(s.list_works(&Default::default()).unwrap().len(), 1);
+        assert!(s.continue_watching(5).unwrap().iter().all(|c| c.work_id.is_some()), "a removed file isn't offered either");
+        // Opened by hand: the next scan files it again, with its progress.
+        let m = s.get_or_create_media("local", &file("[G] Some Show - 01.mkv").uri, "").unwrap();
+        assert_eq!(scan(), 1);
+        assert_eq!(s.play_context(m.id).unwrap().resume_at, 600.0);
+        // Folder added again: everything below it, and only that.
+        s.unhide_under(&r.join("Show")).unwrap();
+        assert_eq!(scan(), 3);
+        assert_eq!(crate::api::dispatch(&s, "media.unhide", &Default::default()).unwrap().unwrap(), 1);
+        assert_eq!(scan(), 1);
+        assert_eq!(s.list_works(&Default::default()).unwrap().len(), 2);
     }
 
     /// A new file must be found even when the folder's timestamp didn't move (Windows can report the

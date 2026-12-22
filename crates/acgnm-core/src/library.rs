@@ -152,6 +152,17 @@ fn has_begun(m: &Media, position: f64) -> bool {
     position > if m.is_reading() { 0.0 } else { 5.0 }
 }
 
+/// SQL condition for the episodes (`e`) that belong to a target with id ?1.
+fn episodes_of(target_type: &str) -> Result<&'static str> {
+    Ok(match target_type {
+        "media" => "e.id=(SELECT episode_id FROM media WHERE id=?1)",
+        "episode" => "e.id=?1",
+        "season" => "e.season_id=?1",
+        "work" => "e.season_id IN (SELECT id FROM seasons WHERE work_id=?1)",
+        _ => bail!("無法標記 {target_type}"),
+    })
+}
+
 fn is_main(e: &Episode) -> bool {
     matches!(e.kind.as_str(), "main" | "movie")
 }
@@ -299,15 +310,30 @@ impl Store {
              OR (target_type='episode' AND target_id IN (SELECT e.id FROM episodes e JOIN seasons s ON s.id=e.season_id WHERE s.work_id=?1))",
             [id],
         )?;
-        // The files stay on disk; without this the next scan would file them again.
-        tx.execute(
-            "UPDATE media SET hidden=1 WHERE source='local' AND format<>'' AND episode_id IN
-               (SELECT e.id FROM episodes e JOIN seasons s ON s.id=e.season_id WHERE s.work_id=?1)",
-            [id],
-        )?;
+        self.hide_media("work", id)?;
         tx.execute("DELETE FROM works WHERE id=?1", [id])?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Before something is deleted: its files stay on disk, and without this the next scan would file them again.
+    fn hide_media(&self, target_type: &str, id: i64) -> Result<()> {
+        self.conn.execute(&format!("UPDATE media SET hidden=1 WHERE episode_id IN (SELECT e.id FROM episodes e WHERE {})", episodes_of(target_type)?), [id])?;
+        Ok(())
+    }
+
+    /// Let the scanner file removed files below this folder again. Returns how many there are.
+    pub fn unhide_under(&self, dir: &std::path::Path) -> Result<usize> {
+        let removed: Vec<(i64, String)> = {
+            let mut st = self.conn.prepare("SELECT id, uri FROM media WHERE hidden=1 AND source='local' AND episode_id IS NULL")?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut n = 0;
+        for (id, _) in removed.iter().filter(|(_, uri)| std::path::Path::new(uri).starts_with(dir)) {
+            n += self.conn.execute("UPDATE media SET hidden=0 WHERE id=?1", [id])?;
+        }
+        Ok(n)
     }
 
     /// Merge `from` into `into`: seasons, tags, creators, relations, comments, ratings (kept if target had none).
@@ -679,7 +705,10 @@ impl Store {
     }
 
     pub fn delete_season(&self, id: i64) -> Result<()> {
-        self.conn.execute("DELETE FROM seasons WHERE id=?1", [id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        self.hide_media("season", id)?;
+        tx.execute("DELETE FROM seasons WHERE id=?1", [id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -763,7 +792,10 @@ impl Store {
     }
 
     pub fn delete_episode(&self, id: i64) -> Result<()> {
-        self.conn.execute("DELETE FROM episodes WHERE id=?1", [id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        self.hide_media("episode", id)?;
+        tx.execute("DELETE FROM episodes WHERE id=?1", [id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -812,8 +844,11 @@ impl Store {
         Ok(self.conn.query_row(&format!("SELECT {MEDIA_COLS} FROM media WHERE uri=?1"), [uri], row_media).optional()?)
     }
 
+    /// Used when something is opened or added by hand or by a tracker, so it also takes back a removed file:
+    /// the next scan files it again.
     pub fn get_or_create_media(&self, source: &str, uri: &str, title: &str) -> Result<Media> {
         if let Some(m) = self.media_by_uri(uri)? {
+            self.conn.execute("UPDATE media SET hidden=0 WHERE id=?1 AND hidden=1", [m.id])?;
             if m.missing && source == "local" {
                 self.conn.execute("UPDATE media SET missing=0 WHERE id=?1", [m.id])?;
             }
@@ -1065,7 +1100,7 @@ impl Store {
             "SELECT p.media_id, p.position, p.duration, p.finished, p.updated_at, s.work_id, m.missing
              FROM progress p JOIN media m ON m.id=p.media_id
              LEFT JOIN episodes e ON e.id=m.episode_id LEFT JOIN seasons s ON s.id=e.season_id
-             WHERE m.format<>'image' AND m.hidden=0
+             WHERE m.format<>'image' AND (m.hidden=0 OR m.episode_id IS NOT NULL)
              ORDER BY p.updated_at DESC LIMIT 400",
         )?;
         let rows: Vec<(i64, f64, Option<f64>, bool, i64, Option<i64>, bool)> = st

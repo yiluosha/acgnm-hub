@@ -194,6 +194,31 @@ fn deletions_travel_and_later_edits_bring_back() {
 }
 
 #[test]
+fn deleting_on_one_device_keeps_the_others_files_away() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("Frieren - 02.mkv"), b"x").unwrap();
+    for order in [true, false] {
+        let (a, b) = (store(), store());
+        let (w, _, m) = sample(&a);
+        sync(&a, &b);
+        // B files something of its own there, which A hasn't heard of when it deletes the work.
+        let scan = || crate::scan::scan_folders(&b, &[dir.path().to_path_buf()], true).unwrap().added;
+        b.add_work_key(id(&b, "葬送的芙莉蓮"), "Frieren").unwrap();
+        assert_eq!(scan(), 1);
+        tick();
+        a.delete_work(w).unwrap();
+        if order { sync(&a, &b) } else { sync(&b, &a) };
+        assert!(b.list_works(&WorkFilter::default()).unwrap().is_empty());
+        assert_eq!(scan(), 0);
+        assert_eq!(dump(&a), dump(&b));
+        // Taken back on the device that has the file.
+        a.get_or_create_media("local", &a.get_media(m).unwrap().uri, "").unwrap();
+        sync(&a, &b);
+        assert_eq!(dump(&a), dump(&b));
+    }
+}
+
+#[test]
 fn moving_seasons_then_deleting_the_old_work_keeps_them() {
     let (a, b) = (store(), store());
     let (w, _, _) = sample(&a);

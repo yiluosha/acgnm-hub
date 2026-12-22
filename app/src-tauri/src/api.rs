@@ -65,6 +65,8 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
                 f.push(p.clone());
             }
             st.store().set_setting("library.folders", &json!(f))?;
+            // Adding a folder (again) asks for everything in it, also what was removed from the library before.
+            st.store().unhide_under(&p)?;
             let opts = st.scan_options(false);
             let rep = scan_with(&st.store(), &[p], &opts)?;
             v(json!({ "folders": f, "report": rep }))

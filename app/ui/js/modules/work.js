@@ -9,6 +9,7 @@ import { subscriptionDialog } from './tracker.js';
 import { addLinkDialog, siteOf } from './shelf.js';
 
 let currentSeason = new Map(); // workId -> season index
+const NOT_BACK = '之後掃描也不會再加回來；要找回來，用設定 → 作品庫 →「找回移除過的項目」。';
 
 export async function renderWork(page, { id }) {
   const d = await call('works.get', { id });
@@ -270,7 +271,7 @@ function epMenu(ev, e, s, d) {
     '-',
     ...e.media.map((m) => ({ text: `${m.source === 'local' ? '在資料夾中顯示' : '開啟網址'}：${m.title || m.uri}`.slice(0, 60), icon: m.source === 'local' ? 'folder' : 'globe', run: () => m.source === 'local' ? call('system.reveal', { path: m.uri }) : call('system.openUrl', { url: m.uri }) })),
     e.media.length ? '-' : null,
-    { text: isReading(d.work.kind) ? '移除這一項' : '刪除這一集', icon: 'trash', danger: true, run: async () => { if (await confirmBox(isReading(d.work.kind) ? '移除這一項？' : '刪除這一集？', '只刪除作品庫裡的紀錄，不會刪除檔案。', { danger: true, ok: '刪除' })) { await call('episodes.delete', { id: e.id }); router.refresh(); } } },
+    { text: isReading(d.work.kind) ? '移除這一項' : '刪除這一集', icon: 'trash', danger: true, run: async () => { if (await confirmBox(isReading(d.work.kind) ? '移除這一項？' : '刪除這一集？', '只刪除作品庫裡的紀錄，不會刪除檔案。' + NOT_BACK, { danger: true, ok: '刪除' })) { await call('episodes.delete', { id: e.id }); router.refresh(); } } },
     ]),
   ]);
 }
@@ -369,7 +370,7 @@ function seasonMenu(anchor, sv, d) {
     } },
     { text: '編輯這一季', icon: 'edit', run: () => editSeason(s) },
     '-',
-    { text: '刪除這一季', icon: 'trash', danger: true, run: async () => { if (await confirmBox('刪除這一季？', '集數紀錄會一起刪除，影片檔不受影響。', { danger: true, ok: '刪除' })) { await call('seasons.delete', { id: s.id }); router.refresh(); } } },
+    { text: '刪除這一季', icon: 'trash', danger: true, run: async () => { if (await confirmBox('刪除這一季？', '集數紀錄會一起刪除，檔案不受影響。' + NOT_BACK, { danger: true, ok: '刪除' })) { await call('seasons.delete', { id: s.id }); router.refresh(); } } },
     ]),
   ]);
 }
@@ -424,7 +425,7 @@ function workMenu(anchor, w, d) {
       if (await confirmBox(`把「${o.title}」合併到「${w.title}」？`, null, { ok: '合併' })) { await call('works.merge', { into: w.id, from: o.id }); router.refresh(); }
     } }), { wide: true }) },
     { text: '刪除作品', icon: 'trash', danger: true, run: async () => {
-      if (await confirmBox(`刪除「${w.title}」？`, '作品庫裡的紀錄、評分和留言會刪除；檔案不會刪除。', { danger: true, ok: '刪除' })) { await call('works.delete', { id: w.id }); router.back(); }
+      if (await confirmBox(`刪除「${w.title}」？`, '作品庫裡的紀錄、評分和留言會刪除；檔案不會刪除。' + NOT_BACK, { danger: true, ok: '刪除' })) { await call('works.delete', { id: w.id }); router.back(); }
     } },
     ]),
   ]);

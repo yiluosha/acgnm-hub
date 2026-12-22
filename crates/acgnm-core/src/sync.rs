@@ -892,6 +892,7 @@ impl Store {
                 return Ok(());
             }
             if let Some((wh, args)) = self.locate(t.name, &key)? {
+                self.hide_files(t.name, &key, &r.c)?;
                 self.conn.execute(&format!("DELETE FROM {} AS x WHERE {wh}", t.name), rusqlite::params_from_iter(args))?;
                 rep.deleted += 1;
             }
@@ -899,6 +900,30 @@ impl Store {
         let seq = self.bump_seq()?;
         self.conn.execute("DELETE FROM sync_log WHERE tbl=?1 AND key=?2", [t.name, &key])?;
         self.write_log(t.name, &key, "", &r.c, seq, true, 0)
+    }
+
+    /// Files this device has below something deleted elsewhere, which that device may not know about: like
+    /// after deleting it here, a scan must not bring them back. With the deletion's clock, so all agree.
+    fn hide_files(&self, t: &str, uid: &str, c: &Clock) -> Result<()> {
+        let below = match t {
+            "works" => "e.season_id IN (SELECT s.id FROM seasons s JOIN works w ON w.id=s.work_id WHERE w.uid=?1)",
+            "seasons" => "e.season_id=(SELECT id FROM seasons WHERE uid=?1)",
+            "episodes" => "e.uid=?1",
+            _ => return Ok(()),
+        };
+        let media: Vec<String> = {
+            let mut st = self.conn.prepare(&format!("SELECT uid FROM media WHERE hidden=0 AND episode_id IN (SELECT e.id FROM episodes e WHERE {below})"))?;
+            let rows = st.query_map([uid], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for m in media {
+            if self.sync_log("media", &m)?.unwrap_or_default().of("hidden", true) < *c {
+                self.conn.execute("UPDATE media SET hidden=1 WHERE uid=?1", [&m])?;
+                let seq = self.bump_seq()?;
+                self.write_log("media", &m, "hidden", c, seq, false, 0)?;
+            }
+        }
+        Ok(())
     }
 
     // ── the same thing created on two devices ──
