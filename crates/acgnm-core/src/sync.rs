@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 /// Bump when the trigger text below changes; triggers are recreated on the next start.
-const TRIGGERS_VERSION: i64 = 2;
+const TRIGGERS_VERSION: i64 = 3;
 /// A device whose clock is further ahead than this is refused, or its edits would win for years.
 const MAX_AHEAD_MS: i64 = 24 * 3600 * 1000;
 
@@ -153,6 +153,7 @@ static TABLES: &[Table] = &[
             f("title", &["title"], &["{r}.title"]),
             f("kind", &["kind"], &["{r}.kind"]),
             f("is_new", &["is_new"], &["{r}.is_new"]),
+            fd("watched", &["watched"], &["{r}.watched"], "{r}.watched=0"),
             f("created_at", &["created_at"], &["{r}.created_at"]),
         ],
     },

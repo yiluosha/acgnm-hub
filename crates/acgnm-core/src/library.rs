@@ -116,9 +116,11 @@ fn row_season(r: &Row) -> rusqlite::Result<Season> {
 const SEASON_COLS: &str = "id, work_id, number, title, kind, year, sort_order, skip_intro_start, skip_intro_end, skip_outro_start";
 
 fn row_episode(r: &Row) -> rusqlite::Result<Episode> {
-    Ok(Episode { id: r.get(0)?, season_id: r.get(1)?, number: r.get(2)?, title: r.get(3)?, kind: r.get(4)?, is_new: r.get(5)? })
+    Ok(Episode { id: r.get(0)?, season_id: r.get(1)?, number: r.get(2)?, title: r.get(3)?, kind: r.get(4)?, is_new: r.get(5)?, watched: r.get(6)? })
 }
-const EP_COLS: &str = "id, season_id, number, title, kind, is_new";
+const EP_COLS: &str = "id, season_id, number, title, kind, is_new, watched";
+/// SQL: episode `e` has been watched.
+const WATCHED: &str = "(e.watched=1 OR EXISTS (SELECT 1 FROM media m JOIN progress p ON p.media_id=m.id WHERE m.episode_id=e.id AND p.finished=1))";
 
 fn row_media(r: &Row) -> rusqlite::Result<Media> {
     Ok(Media {
@@ -482,8 +484,7 @@ impl Store {
             "SELECT w.id, w.kind, w.title, w.title_native, w.year, w.cover, w.watch_status, w.favorite, w.updated_at,
                 (SELECT score FROM ratings WHERE target_type='work' AND target_id=w.id),
                 (SELECT COUNT(*) FROM episodes e JOIN seasons s ON s.id=e.season_id WHERE s.work_id=w.id AND e.kind IN ('main','movie')),
-                (SELECT COUNT(DISTINCT e.id) FROM episodes e JOIN seasons s ON s.id=e.season_id JOIN media m ON m.episode_id=e.id
-                    JOIN progress p ON p.media_id=m.id WHERE s.work_id=w.id AND p.finished=1 AND e.kind IN ('main','movie')),
+                (SELECT COUNT(*) FROM episodes e JOIN seasons s ON s.id=e.season_id WHERE s.work_id=w.id AND e.kind IN ('main','movie') AND {WATCHED}),
                 (SELECT COUNT(*) FROM episodes e JOIN seasons s ON s.id=e.season_id WHERE s.work_id=w.id AND e.is_new=1),
                 (SELECT MAX(p.updated_at) FROM progress p JOIN media m ON m.id=p.media_id JOIN episodes e ON e.id=m.episode_id
                     JOIN seasons s ON s.id=e.season_id WHERE s.work_id=w.id),
@@ -736,7 +737,10 @@ impl Store {
         let mut out = Vec::with_capacity(eps.len());
         for e in eps {
             let media = self.episode_media(e.id)?;
-            let progress = self.best_progress(&media)?;
+            let mut progress = self.best_progress(&media)?;
+            if e.watched {
+                progress.get_or_insert_with(Default::default).finished = true;
+            }
             let score = self.get_rating("episode", e.id)?;
             let comment_count = self.comment_count("episode", e.id)?;
             out.push(EpisodeView { episode: e, media, progress, score, comment_count });
@@ -913,7 +917,8 @@ impl Store {
         let (mut media, mut removed) = (0, 0);
         for e in eps {
             let touched: i64 = tx.query_row(
-                "SELECT (SELECT COUNT(*) FROM progress p JOIN media m ON m.id=p.media_id WHERE m.episode_id=?1)
+                "SELECT (SELECT watched FROM episodes WHERE id=?1)
+                      + (SELECT COUNT(*) FROM progress p JOIN media m ON m.id=p.media_id WHERE m.episode_id=?1)
                       + (SELECT COUNT(*) FROM comments WHERE (target_type='episode' AND target_id=?1) OR (target_type='media' AND target_id IN (SELECT id FROM media WHERE episode_id=?1)))
                       + (SELECT COUNT(*) FROM ratings WHERE (target_type='episode' AND target_id=?1) OR (target_type='media' AND target_id IN (SELECT id FROM media WHERE episode_id=?1)))",
                 [e],
@@ -1026,10 +1031,9 @@ impl Store {
         if status == "on_hold" || status == "dropped" {
             return Ok(None);
         }
-        let watched = "EXISTS (SELECT 1 FROM media m JOIN progress p ON p.media_id=m.id WHERE m.episode_id=e.id AND p.finished=1)";
         let (total, done, new_unwatched): (i64, i64, i64) = self.conn.query_row(
             &format!(
-                "SELECT COUNT(*), COALESCE(SUM({watched}), 0), COALESCE(SUM(e.is_new=1 AND NOT {watched}), 0)
+                "SELECT COUNT(*), COALESCE(SUM({WATCHED}), 0), COALESCE(SUM(e.is_new=1 AND NOT {WATCHED}), 0)
                  FROM episodes e JOIN seasons s ON s.id=e.season_id WHERE s.work_id=?1 AND e.kind IN {COUNTED_KINDS}"
             ),
             [work_id],
@@ -1037,8 +1041,8 @@ impl Store {
         )?;
         let started: bool = self.conn.query_row(
             &format!(
-                "SELECT EXISTS (SELECT 1 FROM episodes e JOIN seasons s ON s.id=e.season_id JOIN media m ON m.episode_id=e.id
-                 JOIN progress p ON p.media_id=m.id WHERE s.work_id=?1 AND e.kind NOT IN {IGNORED_KINDS})"
+                "SELECT EXISTS (SELECT 1 FROM episodes e JOIN seasons s ON s.id=e.season_id WHERE s.work_id=?1 AND e.kind NOT IN {IGNORED_KINDS}
+                   AND (e.watched=1 OR EXISTS (SELECT 1 FROM media m JOIN progress p ON p.media_id=m.id WHERE m.episode_id=e.id)))"
             ),
             [work_id],
             |r| r.get(0),
@@ -1058,25 +1062,18 @@ impl Store {
 
     /// Mark an episode / season / work as watched or unwatched.
     pub fn set_watched(&self, target_type: &str, target_id: i64, watched: bool) -> Result<()> {
-        let media_ids: Vec<i64> = match target_type {
+        let eps = episodes_of(target_type)?;
+        let media_ids = match target_type {
             "media" => vec![target_id],
-            "episode" => self.ids("SELECT id FROM media WHERE episode_id=?1", [target_id])?,
-            "season" => self.ids("SELECT m.id FROM media m JOIN episodes e ON e.id=m.episode_id WHERE e.season_id=?1", [target_id])?,
-            "work" => self.ids(
-                "SELECT m.id FROM media m JOIN episodes e ON e.id=m.episode_id JOIN seasons s ON s.id=e.season_id WHERE s.work_id=?1",
-                [target_id],
-            )?,
-            _ => bail!("無法標記 {target_type}"),
+            _ => self.ids(&format!("SELECT m.id FROM media m JOIN episodes e ON e.id=m.episode_id WHERE {eps}"), [target_id])?,
         };
+        let works = self.ids(&format!("SELECT DISTINCT s.work_id FROM episodes e JOIN seasons s ON s.id=e.season_id WHERE {eps}"), [target_id])?;
+        // Without a source there is no progress to keep it in, so the episode itself remembers.
+        self.conn.execute(
+            &format!("UPDATE episodes AS e SET watched=?2 WHERE {eps} AND watched<>?2 AND (?2=0 OR NOT EXISTS (SELECT 1 FROM media m WHERE m.episode_id=e.id))"),
+            params![target_id, watched],
+        )?;
         let t = now();
-        let mut works: Vec<i64> = vec![];
-        for &m in &media_ids {
-            if let Some(w) = self.work_of_media(m)? {
-                if !works.contains(&w) {
-                    works.push(w);
-                }
-            }
-        }
         for m in media_ids {
             if watched {
                 self.conn.execute(

@@ -282,10 +282,12 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX bookmarks_media ON bookmarks(media_id, position);
     "#,
+    // 7: watched by hand while there was no source, so no media whose progress could say it
+    "ALTER TABLE episodes ADD COLUMN watched INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// A library older than this is copied before it is upgraded, so the user can go back to the previous app.
-const BACKUP_BEFORE: i64 = 6;
+const BACKUP_BEFORE: i64 = 7;
 
 pub fn open(path: &Path) -> Result<Connection> {
     if let Some(dir) = path.parent() {

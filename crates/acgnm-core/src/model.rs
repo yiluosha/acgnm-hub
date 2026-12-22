@@ -162,6 +162,8 @@ pub struct Episode {
     pub title: String,
     pub kind: String,
     pub is_new: bool,
+    /// Marked as watched while it had no source. Otherwise the progress of its media says it.
+    pub watched: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

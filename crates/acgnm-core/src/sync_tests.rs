@@ -162,6 +162,48 @@ fn watched_is_not_undone_by_an_older_partial_view() {
 }
 
 #[test]
+fn watched_without_a_source_travels_and_older_devices_do_not_mind() {
+    let (a, b) = (store(), store());
+    let (_, e, _) = sample(&a);
+    let e2 = a.add_episode(a.get_episode(e).unwrap().season_id, Some(2.0), "", "main").unwrap().id;
+    sync(&a, &b);
+    a.set_watched("episode", e2, true).unwrap();
+    sync(&a, &b);
+    let eb: i64 = b.conn.query_row("SELECT id FROM episodes WHERE number=2", [], |r| r.get(0)).unwrap();
+    assert!(b.get_episode(eb).unwrap().watched);
+    tick();
+    b.set_watched("episode", eb, false).unwrap();
+    sync(&a, &b);
+    assert!(!a.get_episode(e2).unwrap().watched);
+    let mut batch = a.sync_export(0).unwrap();
+    batch.rows.iter_mut().for_each(|r| drop(r.f.remove("watched")));
+    let c = store();
+    c.sync_apply(&batch).unwrap();
+    assert_eq!(c.conn.query_row("SELECT count(*) FROM episodes", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+}
+
+#[test]
+fn upgrade_from_v6_adds_watched_and_logs_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    db::create_old(&path, 6)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER sync_upd_episodes AFTER UPDATE ON episodes BEGIN SELECT 1; END;
+             INSERT INTO works (id, uid, title, created_at, updated_at) VALUES (1, 'aa', 'A', 1, 1);
+             INSERT INTO seasons (id, uid, work_id) VALUES (1, 'bb', 1);
+             INSERT INTO episodes (id, uid, season_id, number, created_at) VALUES (1, 'cc', 1, 1, 1);
+             UPDATE sync_state SET triggers=2;",
+        )
+        .unwrap();
+    let s = Store::new(db::open(&path).unwrap());
+    assert!(dir.path().join("library-backup-v6.db").exists());
+    assert!(!s.get_episode(1).unwrap().watched);
+    s.set_watched("episode", 1, true).unwrap();
+    assert_eq!(s.conn.query_row("SELECT count(*) FROM sync_log WHERE tbl='episodes' AND key='cc' AND field='watched'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+}
+
+#[test]
 fn deletions_travel_and_later_edits_bring_back() {
     let (a, b) = (store(), store());
     let (w, e, _) = sample(&a);

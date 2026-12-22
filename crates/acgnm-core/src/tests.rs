@@ -312,3 +312,30 @@ fn feedback_an_older_version_left_on_filed_media_is_moved_on_open() {
     assert_eq!(s.list_comments("episode", e, false).unwrap().len(), 1);
     assert_eq!(s.work_detail(w).unwrap().seasons[0].episodes[0].score, Some(7.0));
 }
+
+#[test]
+fn episodes_without_a_source_can_be_watched() {
+    let s = store();
+    let w = s.create_work("anime", "A").unwrap().id;
+    let se = s.add_season(w, Some(1), "", "tv").unwrap().id;
+    let e = s.add_episode(se, Some(1.0), "", "main").unwrap().id;
+    let e2 = s.add_episode(se, Some(2.0), "", "main").unwrap().id;
+    let seen = |i: usize| s.work_detail(w).unwrap().seasons[0].episodes[i].progress.as_ref().is_some_and(|p| p.finished);
+    let status = || s.get_work(w).unwrap().watch_status;
+    s.set_watched("episode", e, true).unwrap();
+    assert!(seen(0) && !seen(1));
+    assert_eq!((status().as_str(), s.summaries(&[w]).unwrap()[0].watched_count), ("watching", 1));
+    s.set_watched("season", se, true).unwrap();
+    assert_eq!((status().as_str(), s.summaries(&[w]).unwrap()[0].watched_count), ("completed", 2));
+    // A source added later: still watched, also after a look inside, and kept when its file goes.
+    let m = s.get_or_create_media("local", "/a/1.mkv", "").unwrap().id;
+    s.attach_media(m, Some(e)).unwrap();
+    s.conn.execute("UPDATE media SET missing=1", []).unwrap();
+    assert_eq!(s.clean_missing(None).unwrap(), (0, 0));
+    s.conn.execute("UPDATE media SET missing=0", []).unwrap();
+    s.save_progress(m, 60.0, Some(1440.0)).unwrap();
+    assert!(seen(0));
+    s.set_watched("episode", e, false).unwrap();
+    s.set_watched("episode", e2, false).unwrap();
+    assert!(!seen(0) && !seen(1));
+}

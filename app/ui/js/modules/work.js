@@ -254,7 +254,7 @@ function episodeRow(e, s, d) {
     h('div.right',
       e.score != null ? h('span.num', { style: { fontWeight: 700, color: 'var(--text-2)' } }, fmtScore(e.score)) : null,
       h('button.icon-btn.sm', { title: '評分與留言', html: icon('comment'), onclick: (ev) => { ev.stopPropagation(); episodeDialog(e, s, d); } }),
-      h('button.check', { title: watched ? '標記為未看' : '標記看過', html: icon('check'), onclick: async (ev) => { ev.stopPropagation(); await call('watched.set', { type: 'episode', id: e.id, watched: !watched }); router.refresh(); } }),
+      h('button.check', { title: watched ? '標記為未看' : '標記看過', html: icon('check'), onclick: async (ev) => { ev.stopPropagation(); try { await call('watched.set', { type: 'episode', id: e.id, watched: !watched }); router.refresh(); } catch (er) { toastErr(er); } } }),
     ),
   );
   return row;
