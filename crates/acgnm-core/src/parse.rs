@@ -45,9 +45,10 @@ static RE_SEASON_WORD: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(?:\b(?:season|s)\s?(\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th)\s+season\b|第\s*([0-9一二三四五六七八九十]+)\s*[季期部]|([0-9一二三四五六七八九十]+)\s*期\b)").unwrap()
 });
 static RE_CJK_EP: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"第\s*(\d{1,4}(?:\.\d)?)\s*[話话集回]").unwrap());
+    // Chinese numerals before 回 only at the end of a word: "第一回戦" is part of a title.
+    Lazy::new(|| Regex::new(r"第\s*(?:(\d{1,4}(?:\.\d)?)\s*[話话集回]|([零〇一二三四五六七八九十百千]{1,8})\s*(?:[話话集]|回(?:\s|$|[「『])))").unwrap());
 static RE_EP_WORD: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)\b(?:ep?|episode|#)\s?\.?\s?(\d{1,4}(?:\.\d)?)(?:v(\d))?\b").unwrap()
+    Regex::new(r"(?i)(?:\b(?:ep?|episode)\s?\.?|[#＃])\s?(\d{1,4}(?:\.\d)?)(?:v(\d))?\b").unwrap()
 });
 static RE_SPECIAL: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)\b(NCOP|NCED|OP|ED|PV|CM|SP|OVA|OAD|ONA|OAV|Special|Menu|Preview|Trailer|Teaser)\s?(\d{0,3})\b").unwrap()
@@ -79,15 +80,31 @@ pub fn cn_num(s: &str) -> Option<u32> {
     if let Ok(n) = s.parse::<u32>() {
         return Some(n);
     }
-    let digit = |c: char| "零一二三四五六七八九".chars().position(|d| d == c).map(|p| p as u32);
-    let chars: Vec<char> = s.chars().collect();
-    match chars.as_slice() {
-        [c] if *c == '十' => Some(10),
-        [c] => digit(*c),
-        ['十', c] => digit(*c).map(|d| 10 + d),
-        [c, '十'] => digit(*c).map(|d| d * 10),
-        [a, '十', b] => Some(digit(*a)? * 10 + digit(*b)?),
-        _ => None,
+    let (mut total, mut digits, mut last_unit) = (0u32, None::<u32>, u32::MAX);
+    for c in s.chars() {
+        if let Some(d) = "零一二三四五六七八九".chars().position(|d| d == if c == '〇' { '零' } else { c }) {
+            // Digit after digit: "一二三" as 123, "百零五" as 105, but nothing like "百二三".
+            if last_unit != u32::MAX && digits.is_some_and(|n| n != 0) {
+                return None;
+            }
+            digits = Some(digits.unwrap_or(0).checked_mul(10)?.checked_add(d as u32)?);
+            continue;
+        }
+        let unit = match c {
+            '十' => 10,
+            '百' => 100,
+            '千' => 1000,
+            _ => return None,
+        };
+        if unit >= last_unit || digits.is_some_and(|n| n > 9) {
+            return None;
+        }
+        total += digits.take().filter(|n| *n > 0).unwrap_or(1) * unit;
+        last_unit = unit;
+    }
+    match digits {
+        Some(d) => total.checked_add(d),
+        None => (last_unit != u32::MAX).then_some(total),
     }
 }
 
@@ -109,6 +126,73 @@ fn is_tech(tok: &str) -> bool {
     // multi-token tech blocks like "1080p AVC AAC" or "WEB-DL 1080p"
     let parts: Vec<&str> = t.split(|c: char| c == ' ' || c == '_' || c == '+' || c == '&' || c == ',').filter(|p| !p.is_empty()).collect();
     parts.len() > 1 && parts.iter().all(|p| TECH.is_match(p))
+}
+
+/// Folders that hold all kinds of videos, so their name is no show's.
+pub(crate) fn is_generic_folder(name: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "anime", "animes", "animation", "動畫", "动画", "動漫", "动漫", "アニメ", "新番", "番組", "番组", "video", "videos", "影片", "视频", "視頻", "影音", "movie", "movies", "film",
+        "films", "電影", "电影", "映画", "劇場版", "剧场版", "tv", "tv shows", "tv series", "shows", "series", "media", "torrent", "torrents", "complete", "completed", "temp", "tmp",
+    ];
+    crate::read::names::is_generic(name) || WORDS.contains(&name.trim().to_lowercase().as_str())
+}
+
+/// Folders beside a show's episodes that hold its extras.
+pub(crate) fn is_extras_folder(name: &str) -> bool {
+    static RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)^(?:sps?|specials?|extras?|bonus|ovas?|oads?|onas?|pvs?|cms?|ncop|nced|nc|ncop\s?[&+]\s?nced|op\s?[&+]\s?ed|menus?|previews?|trailers?|特典(?:映像)?|映像特典|特別篇|特别篇|番外篇?)$").unwrap()
+    });
+    RE.is_match(name.trim())
+}
+
+/// An OP/PV/SP… tag in what is left of a name.
+struct Special {
+    kind: String,
+    number: Option<f64>,
+    start: usize,
+    /// Nothing but the tag.
+    whole: bool,
+}
+
+/// The same letters are words of titles too ("Trailer Park Boys", "Special A", "Ed Edd n Eddy").
+/// `numbered`: the episode is known already, so only a tag right before its number counts ("Show OVA - 02").
+/// `sxxeyy`: the name states a regular season and episode.
+fn find_special(s: &str, numbered: bool, sxxeyy: bool) -> Option<Special> {
+    RE_SPECIAL.captures_iter(s).find_map(|c| {
+        let m = c.get(0).unwrap();
+        let (tag, digits) = (c[1].to_string(), &c[2]);
+        let (before, rest) = (s[..m.start()].trim(), s[m.end()..].trim());
+        let last = rest.split_whitespace().all(is_tech);
+        let dashed = before.ends_with(['-', '–', '—']);
+        let upper = tag.to_uppercase();
+        let word = matches!(upper.as_str(), "SPECIAL" | "MENU" | "PREVIEW" | "TRAILER" | "TEASER");
+        if !word && !matches!(upper.as_str(), "NCOP" | "NCED" | "OVA" | "OAD" | "OAV") {
+            // "Ed" and "Op" are names unless something marks them as a tag.
+            let mixed = tag != upper && tag != tag.to_lowercase();
+            let attached = !digits.is_empty() && !m.as_str().contains(char::is_whitespace);
+            if mixed && !dashed && !attached || tag != upper && before.is_empty() && !last && digits.is_empty() {
+                return None;
+            }
+        }
+        if word && matches!(before.to_lowercase().as_str(), "the" | "a" | "an") {
+            return None; // "The Menu"
+        }
+        let ok = if numbered {
+            !before.is_empty() && last && !(word && sxxeyy)
+        } else if word {
+            let next = rest.split_whitespace().next().unwrap_or("");
+            let ends = last || is_tech(next) || !next.starts_with(char::is_alphanumeric);
+            !digits.is_empty() || ends || !before.is_empty() && (!matches!(upper.as_str(), "SPECIAL" | "MENU") || matches!(next.to_lowercase().as_str(), "ep" | "episode"))
+        } else {
+            true
+        };
+        ok.then(|| Special { kind: special_kind(&tag), number: digits.parse().ok(), start: m.start(), whole: before.is_empty() && last })
+    })
+}
+
+/// The tag when `t` is one and nothing else.
+fn only_special(t: &str) -> Option<(String, Option<f64>)> {
+    RE_SPECIAL.captures(t).filter(|c| c[0].len() == t.len()).map(|c| (special_kind(&c[1]), c[2].parse().ok()))
 }
 
 /// Parse a filename (with or without extension). `hint_dirs` are parent folder names,
@@ -157,6 +241,8 @@ pub fn parse_filename(name: &str, hint_dirs: &[&str]) -> ParsedName {
         o.trim().to_string()
     };
 
+    // "[Group] Show [NCOP][1080p]"
+    let mut tag: Option<(String, Option<f64>)> = None;
     if outside.trim().is_empty() || outside.chars().all(|c| !c.is_alphanumeric()) {
         let mut title: Option<String> = None;
         for (i, (_, _, inner)) in brackets.iter().enumerate() {
@@ -172,12 +258,10 @@ pub fn parse_filename(name: &str, hint_dirs: &[&str]) -> ParsedName {
                 }
                 continue;
             }
-            if let Some(c) = RE_SPECIAL.captures(t) {
-                if c.get(0).unwrap().as_str().len() == t.len() {
-                    out.episode_kind = special_kind(&c[1]);
-                    out.episode = c.get(2).and_then(|v| v.as_str().parse().ok());
-                    continue;
-                }
+            if let Some((kind, n)) = only_special(t) {
+                out.episode_kind = kind;
+                out.episode = out.episode.or(n);
+                continue;
             }
             if is_tech(t) || RE_YEAR.is_match(&format!("({t})")) {
                 continue;
@@ -203,6 +287,8 @@ pub fn parse_filename(name: &str, hint_dirs: &[&str]) -> ParsedName {
                 }
             } else if i == 0 && *st == 0 {
                 // group, drop
+            } else if let Some(t) = only_special(t) {
+                tag = tag.or(Some(t));
             } else if !is_tech(t) && RE_YEAR.find(&s[*st..*en]).is_none() && out.episode.is_none() && last <= *st {
                 // Bracketed text after the title (e.g. alt title) — keep as alt title.
                 if t.chars().any(|c| c.is_alphabetic()) && t.chars().count() > 1 && !RE_SPECIAL.is_match(t) {
@@ -217,21 +303,34 @@ pub fn parse_filename(name: &str, hint_dirs: &[&str]) -> ParsedName {
     }
 
     // Season + episode.
+    let bracket_ep = out.episode.is_some();
+    let mut sxxeyy = false;
+    // Nothing but the episode stands before the text that is left: it is the episode's own title when a folder
+    // names the show, and the show otherwise.
+    let mut leading = false;
     if let Some(c) = RE_SXXEYY.captures(&s) {
         out.season = c[1].parse().ok();
         if out.episode.is_none() {
             out.episode = c[2].parse().ok();
         }
         out.version = out.version.or(c.get(3).and_then(|v| v.as_str().parse().ok()));
+        sxxeyy = out.season != Some(0);
         let start = c.get(0).unwrap().start();
         s.truncate(start);
     }
     if let Some(c) = RE_CJK_EP.captures(&s) {
         if out.episode.is_none() {
-            out.episode = c[1].parse().ok();
+            out.episode = c.get(1).and_then(|m| m.as_str().parse().ok()).or_else(|| cn_num(c.get(2)?.as_str()).map(f64::from));
         }
         let r = c.get(0).unwrap().range();
-        s.replace_range(r, " ");
+        // What follows is the episode's title, or says that this is its PV.
+        let tail: Vec<&str> = s[r.end..].split_whitespace().collect();
+        if let Some((kind, _)) = tail.first().and_then(|t| only_special(t)).filter(|_| tail[1..].iter().all(|t| is_tech(t))) {
+            out.episode_kind = kind;
+            s.truncate(r.start);
+        } else {
+            leading = cut_episode(&mut s, r);
+        }
     }
     if let Some(c) = RE_SEASON_WORD.captures(&s) {
         let n = (1..=4).find_map(|i| c.get(i)).and_then(|m| cn_num(m.as_str()));
@@ -253,21 +352,29 @@ pub fn parse_filename(name: &str, hint_dirs: &[&str]) -> ParsedName {
         if let Some(c) = RE_EP_WORD.captures(&s) {
             out.episode = c[1].parse().ok();
             out.version = c.get(2).and_then(|v| v.as_str().parse().ok());
-            let st = c.get(0).unwrap().start();
-            s.truncate(st);
+            let r = c.get(0).unwrap().range();
+            if s[r.clone()].starts_with(['#', '＃']) {
+                leading = cut_episode(&mut s, r);
+            } else {
+                s.truncate(r.start);
+            }
         }
     }
     if out.episode_kind == "main" {
-        if let Some(c) = RE_SPECIAL.captures(&s) {
-            out.episode_kind = special_kind(&c[1]);
-            if out.episode.is_none() {
-                out.episode = c.get(2).and_then(|v| v.as_str().parse().ok());
-            }
-            let st = c.get(0).unwrap().start();
-            if st > 0 {
-                s.truncate(st);
+        if let Some(t) = find_special(&s, out.episode.is_some(), sxxeyy) {
+            out.episode_kind = t.kind;
+            out.episode = out.episode.or(t.number);
+            leading |= t.whole;
+            if t.start > 0 {
+                s.truncate(t.start);
             }
         }
+    }
+    let tag = tag.filter(|_| out.episode_kind == "main" && (bracket_ep || out.episode.is_none()));
+    let tagged = tag.is_some();
+    if let Some((kind, n)) = tag {
+        out.episode_kind = kind;
+        out.episode = out.episode.or(n);
     }
     // Strip trailing tech words left outside brackets (scene names).
     let mut words: Vec<&str> = s.split_whitespace().collect();
@@ -277,14 +384,14 @@ pub fn parse_filename(name: &str, hint_dirs: &[&str]) -> ParsedName {
         }
     }
     s = words.join(" ");
-    if out.episode.is_none() {
+    if out.episode.is_none() && !tagged {
         if let Some(c) = RE_NUM_ONLY.captures(s.trim()) {
             out.episode = c[1].parse().ok();
             out.version = c.get(2).and_then(|v| v.as_str().parse().ok());
             s.clear();
         }
     }
-    if out.episode.is_none() {
+    if out.episode.is_none() && !tagged {
         if let Some(c) = RE_TRAILING_EP.captures(&s) {
             let n: f64 = c[1].parse().unwrap_or(0.0);
             // Avoid eating titles like "86" or "Mob Psycho 100" — require more title text before.
@@ -330,8 +437,20 @@ pub fn parse_filename(name: &str, hint_dirs: &[&str]) -> ParsedName {
         if dp.is_some() {
             continue;
         }
-        if out.title.is_empty() {
-            out.title = clean_title(&parse_folder_title(d));
+        if out.title.is_empty() || leading && !is_generic_folder(d) {
+            // "Show/SP/01.mkv"
+            if is_extras_folder(d) {
+                if out.episode_kind == "main" {
+                    out.episode_kind = "sp".into();
+                }
+                continue;
+            }
+            let folder = parse_filename(&format!("{d}.mkv"), &[]);
+            if out.title.is_empty() || !folder.title.is_empty() {
+                out.title = folder.title;
+                out.alt_titles.clear();
+                out.season = out.season.or(folder.season);
+            }
         }
         break;
     }
@@ -339,6 +458,17 @@ pub fn parse_filename(name: &str, hint_dirs: &[&str]) -> ParsedName {
         out.episode_kind = "movie".into();
     }
     out
+}
+
+/// Cut the episode number and the episode's title after it. A name that starts with the number keeps the text
+/// after it, which may be the show (returns true).
+fn cut_episode(s: &mut String, number: std::ops::Range<usize>) -> bool {
+    if clean_title(&s[..number.start]).is_empty() {
+        s.replace_range(number, " ");
+        return true;
+    }
+    s.truncate(number.start);
+    false
 }
 
 fn special_kind(tag: &str) -> String {
@@ -352,7 +482,7 @@ fn special_kind(tag: &str) -> String {
     .into()
 }
 
-fn folder_season(d: &str) -> Option<u32> {
+pub(crate) fn folder_season(d: &str) -> Option<u32> {
     let t = d.trim();
     static RE: Lazy<Regex> = Lazy::new(|| {
         Regex::new(r"(?i)^(?:season\s?(\d{1,2})|s(\d{1,2})|第\s*([0-9一二三四五六七八九十]+)\s*[季期部]|(\d{1,2})(?:st|nd|rd|th) season)$").unwrap()
@@ -475,10 +605,155 @@ mod tests {
         assert_eq!(r.title, "Frieren");
         assert_eq!(r.episode, Some(5.0));
     }
+    /// (name, title, season, episode, kind)
+    #[test]
+    fn real_world_names() {
+        #[rustfmt::skip]
+        let table: &[(&str, &str, Option<u32>, Option<f64>, &str)] = &[
+            ("[SubsPlease] Sousou no Frieren - 05 (1080p) [ABCD1234].mkv", "Sousou no Frieren", None, Some(5.0), "main"),
+            ("[Nekomoe kissaten][Frieren][05][1080p][CHS].mp4", "Frieren", None, Some(5.0), "main"),
+            ("[Nekomoe kissaten][Sousou no Frieren][05v2][1080p][CHS].mp4", "Sousou no Frieren", None, Some(5.0), "main"),
+            ("[Lilith-Raws] 葬送的芙莉蓮 / Sousou no Frieren - 05 [Baha][WEB-DL][1080p][AVC AAC][CHT][MP4].mp4", "葬送的芙莉蓮", None, Some(5.0), "main"),
+            ("Frieren.S01E05.1080p.WEB.mkv", "Frieren", Some(1), Some(5.0), "main"),
+            ("Frieren.Beyond.Journeys.End.S01E05.The.Hero.1080p.WEB.H264.mkv", "Frieren Beyond Journeys End", Some(1), Some(5.0), "main"),
+            ("Frieren S01E05v2 [1080p].mkv", "Frieren", Some(1), Some(5.0), "main"),
+            ("Frieren S00E01.mkv", "Frieren", Some(0), Some(1.0), "main"),
+            ("葬送的芙莉蓮 第05話 旅立ち.mp4", "葬送的芙莉蓮", None, Some(5.0), "main"),
+            ("葬送的芙莉蓮 第05話.mp4", "葬送的芙莉蓮", None, Some(5.0), "main"),
+            ("葬送的芙莉蓮 第二季 第05話 旅立ち [1080p].mp4", "葬送的芙莉蓮", Some(2), Some(5.0), "main"),
+            ("葬送的芙莉蓮 - 第05話「旅立ち」.mp4", "葬送的芙莉蓮", None, Some(5.0), "main"),
+            ("葬送的芙莉蓮第05集.mp4", "葬送的芙莉蓮", None, Some(5.0), "main"),
+            ("葬送的芙莉蓮 第五話 旅立ち.mp4", "葬送的芙莉蓮", None, Some(5.0), "main"),
+            ("海賊王 第一百話.mp4", "海賊王", None, Some(100.0), "main"),
+            ("海賊王 第1100集 1080p.mp4", "海賊王", None, Some(1100.0), "main"),
+            ("第05話 葬送的芙莉蓮.mp4", "葬送的芙莉蓮", None, Some(5.0), "main"),
+            ("第05話.mp4", "", None, Some(5.0), "main"),
+            ("葬送的芙莉蓮 第05話 PV.mp4", "葬送的芙莉蓮", None, Some(5.0), "pv"),
+            ("葬送的芙莉蓮 第05話 PV 1080p.mp4", "葬送的芙莉蓮", None, Some(5.0), "pv"),
+            ("Show 第05話v2.mp4", "Show", None, Some(5.0), "main"),
+            ("Show SP 第01話 開始.mp4", "Show", None, Some(1.0), "sp"),
+            ("Yuru Camp #01.mkv", "Yuru Camp", None, Some(1.0), "main"),
+            ("Yuru Camp #01 ふじさん.mkv", "Yuru Camp", None, Some(1.0), "main"),
+            ("Yuru Camp#02.mkv", "Yuru Camp", None, Some(2.0), "main"),
+            ("[Group] Yuru Camp #03 [1080p].mkv", "Yuru Camp", None, Some(3.0), "main"),
+            ("Yuru Camp #04v2.mkv", "Yuru Camp", None, Some(4.0), "main"),
+            ("Yuru Camp ＃05.mkv", "Yuru Camp", None, Some(5.0), "main"),
+            ("#06.mkv", "", None, Some(6.0), "main"),
+            ("#07 ふじさん.mkv", "ふじさん", None, Some(7.0), "main"),
+            ("Trailer Park Boys S01E01.mkv", "Trailer Park Boys", Some(1), Some(1.0), "main"),
+            ("Trailer Park Boys S02E01.mkv", "Trailer Park Boys", Some(2), Some(1.0), "main"),
+            ("Trailer.Park.Boys.S01E01.1080p.mkv", "Trailer Park Boys", Some(1), Some(1.0), "main"),
+            ("Trailer Park Boys 05.mkv", "Trailer Park Boys", None, Some(5.0), "main"),
+            ("Special A - 05.mkv", "Special A", None, Some(5.0), "main"),
+            ("[Group][Special A][05][1080p].mkv", "Special A", None, Some(5.0), "main"),
+            ("Special A 05.mkv", "Special A", None, Some(5.0), "main"),
+            ("[HorribleSubs] Special 7 - 03 [1080p].mkv", "Special 7", None, Some(3.0), "main"),
+            ("Ed Edd n Eddy S01E02.mkv", "Ed Edd n Eddy", Some(1), Some(2.0), "main"),
+            ("Ed Edd n Eddy - 02.mkv", "Ed Edd n Eddy", None, Some(2.0), "main"),
+            ("Mister Ed S01E01.mkv", "Mister Ed", Some(1), Some(1.0), "main"),
+            ("Mister Ed 05.mkv", "Mister Ed", None, Some(5.0), "main"),
+            ("Ed Wood (1994).mkv", "Ed Wood", None, None, "movie"),
+            ("Op Center S01E02.mkv", "Op Center", Some(1), Some(2.0), "main"),
+            ("The Menu (2022).mkv", "The Menu", None, None, "movie"),
+            ("Special A.mkv", "Special A", None, None, "movie"),
+            ("The Special One.mkv", "The Special One", None, None, "movie"),
+            ("Ghost in the Shell Special Edition.mkv", "Ghost in the Shell Special Edition", None, None, "movie"),
+            ("Trailer Park Boys The Movie.mkv", "Trailer Park Boys The Movie", None, None, "movie"),
+            ("Frieren Trailer.mkv", "Frieren", None, None, "pv"),
+            ("Frieren - Trailer 2.mkv", "Frieren", None, Some(2.0), "pv"),
+            ("Frieren Trailer 1080p.mkv", "Frieren", None, None, "pv"),
+            ("Frieren Special 1.mkv", "Frieren", None, Some(1.0), "sp"),
+            ("Frieren Special.mkv", "Frieren", None, None, "sp"),
+            ("Frieren Special - 02.mkv", "Frieren", None, Some(2.0), "sp"),
+            ("Frieren Special Episode.mkv", "Frieren", None, None, "sp"),
+            ("[Group] Show Name - NCOP1 [1080p].mkv", "Show Name", None, Some(1.0), "op"),
+            ("[Group] Show Name - NCED [1080p].mkv", "Show Name", None, None, "ed"),
+            ("[Group] Show Name - OP1 [1080p].mkv", "Show Name", None, Some(1.0), "op"),
+            ("[Group] Show Name - ED [1080p].mkv", "Show Name", None, None, "ed"),
+            ("[Group] Show Name ED2 [1080p].mkv", "Show Name", None, Some(2.0), "ed"),
+            ("[Group] Show Name - PV [1080p].mkv", "Show Name", None, None, "pv"),
+            ("[Group] Show Name PV2 [1080p].mkv", "Show Name", None, Some(2.0), "pv"),
+            ("[Group] Show Name - SP [1080p].mkv", "Show Name", None, None, "sp"),
+            ("[Group] Show Name - SP2 [1080p].mkv", "Show Name", None, Some(2.0), "sp"),
+            ("[Group] Show Name SP 03 [1080p].mkv", "Show Name", None, Some(3.0), "sp"),
+            ("[Group] Show Name - OVA [1080p].mkv", "Show Name", None, None, "ova"),
+            ("[Group] Show Name OVA - 02 [1080p].mkv", "Show Name", None, Some(2.0), "ova"),
+            ("[Group] Show Name OVA2 [1080p].mkv", "Show Name", None, Some(2.0), "ova"),
+            ("[Group] Show Name - Ed 1 [1080p].mkv", "Show Name", None, Some(1.0), "ed"),
+            ("[Group] Show Name OAD [01][1080p].mkv", "Show Name", None, Some(1.0), "ova"),
+            ("[Group][Show Name][SP][1080p].mkv", "Show Name", None, None, "sp"),
+            ("[Group][Show Name][OVA1][1080p].mkv", "Show Name", None, Some(1.0), "ova"),
+            ("[Group][Show Name][01][SP][1080p].mkv", "Show Name", None, Some(1.0), "sp"),
+            ("[VCB-Studio] Frieren [NCOP][Ma10p_1080p][x265_flac].mkv", "Frieren", None, None, "op"),
+            ("[VCB-Studio] Frieren [NCED2][Ma10p_1080p][x265_flac].mkv", "Frieren", None, Some(2.0), "ed"),
+            ("[VCB-Studio] Frieren [PV01][Ma10p_1080p][x265_flac].mkv", "Frieren", None, Some(1.0), "pv"),
+            ("[VCB-Studio] Frieren [Menu01][Ma10p_1080p][x265_flac].mkv", "Frieren", None, Some(1.0), "pv"),
+            ("[VCB-Studio] Frieren [05][Ma10p_1080p][x265_flac].mkv", "Frieren", None, Some(5.0), "main"),
+            ("Show.OVA.S01E02.mkv", "Show", Some(1), Some(2.0), "ova"),
+            ("Show.S01.NCOP1.1080p.mkv", "Show", Some(1), Some(1.0), "op"),
+            ("show ova 2.mkv", "show", None, Some(2.0), "ova"),
+            ("NCOP1.mkv", "NCOP1", None, Some(1.0), "op"),
+            ("NCED.mkv", "NCED", None, None, "ed"),
+            ("SP01.mkv", "SP01", None, Some(1.0), "sp"),
+            ("OVA.mkv", "OVA", None, None, "ova"),
+            ("PV1 Frieren.mkv", "PV1 Frieren", None, Some(1.0), "pv"),
+            ("PV 葬送的芙莉蓮.mkv", "PV 葬送的芙莉蓮", None, None, "pv"),
+            ("Trailer - Frieren.mkv", "Trailer - Frieren", None, None, "pv"),
+            ("01.mkv", "", None, Some(1.0), "main"),
+            ("05v2.mkv", "", None, Some(5.0), "main"),
+            ("12.5.mkv", "", None, Some(12.5), "main"),
+            ("EP05.mkv", "", None, Some(5.0), "main"),
+            ("E05.mkv", "", None, Some(5.0), "main"),
+            ("S01E05.mkv", "", Some(1), Some(5.0), "main"),
+            ("Frieren EP05.mkv", "Frieren", None, Some(5.0), "main"),
+            ("Frieren Episode 5.mkv", "Frieren", None, Some(5.0), "main"),
+            ("Frieren 05.mkv", "Frieren", None, Some(5.0), "main"),
+            ("Frieren_-_05_[1080p].mkv", "Frieren", None, Some(5.0), "main"),
+            ("[Group] Show Name - 12.5 [1080p].mkv", "Show Name", None, Some(12.5), "main"),
+            ("[Group] Kaguya-sama wa Kokurasetai 2nd Season - 03 [720p].mkv", "Kaguya-sama wa Kokurasetai", Some(2), Some(3.0), "main"),
+            ("[Group] Oshi no Ko S2 - 11v2 [1080p].mkv", "Oshi no Ko", Some(2), Some(11.0), "main"),
+            ("[Group] Oshi no Ko Season 2 - 11 [1080p].mkv", "Oshi no Ko", Some(2), Some(11.0), "main"),
+            ("[Group] Kimi no Na wa (2016) [BD 1080p].mkv", "Kimi no Na wa", None, None, "movie"),
+            ("[Group] Blade Runner 2049 (2017) [1080p].mkv", "Blade Runner 2049", None, None, "movie"),
+            ("Blade.Runner.2049.2017.1080p.BluRay.mkv", "Blade Runner 2049 2017", None, None, "movie"),
+            ("2001 A Space Odyssey (1968).mkv", "2001 A Space Odyssey", None, None, "movie"),
+            ("86 - 03.mkv", "86", None, Some(3.0), "main"),
+            ("86.mkv", "", None, Some(86.0), "main"),
+            ("[Group] 86 - Eighty Six - 03 [1080p].mkv", "86 - Eighty Six", None, Some(3.0), "main"),
+            ("Mob Psycho 100 - 03.mkv", "Mob Psycho 100", None, Some(3.0), "main"),
+            ("Mob Psycho 100 III - 03.mkv", "Mob Psycho 100 III", None, Some(3.0), "main"),
+            ("Mob Psycho 100 S02E03.mkv", "Mob Psycho 100", Some(2), Some(3.0), "main"),
+            ("One Piece - 1100 [1080p].mkv", "One Piece", None, Some(1100.0), "main"),
+            ("Steins;Gate 0 - 05.mkv", "Steins;Gate 0", None, Some(5.0), "main"),
+            ("Evangelion 3.0+1.0 (2021) [1080p].mkv", "Evangelion 3.0+1.0", None, None, "movie"),
+            ("Kimetsu no Yaiba - Mugen Ressha-hen (2020).mkv", "Kimetsu no Yaiba - Mugen Ressha-hen", None, None, "movie"),
+            ("JOJO的奇妙冒險 第五部 第05話 標題.mkv", "JOJO的奇妙冒險", Some(5), Some(5.0), "main"),
+            ("一期一會 第03話 二期.mkv", "一期一會", None, Some(3.0), "main"),
+            ("Opus.COLORs - 03.mkv", "Opus.COLORs", None, Some(3.0), "main"),
+            ("Edens Zero - 05.mkv", "Edens Zero", None, Some(5.0), "main"),
+            ("Spy x Family - 05.mkv", "Spy x Family", None, Some(5.0), "main"),
+            ("Pop Team Epic S2 - 05.mkv", "Pop Team Epic", Some(2), Some(5.0), "main"),
+            ("[G] Show - 05 [SP].mkv", "Show", None, Some(5.0), "main"),
+            ("[G] Show SP - 05 [1080p].mkv", "Show", None, Some(5.0), "sp"),
+            ("Show CM Collection 01.mkv", "Show", None, None, "pv"),
+            ("Preview of Love S01E03.mkv", "Preview of Love", Some(1), Some(3.0), "main"),
+            ("Teaser Girl 03.mkv", "Teaser Girl", None, Some(3.0), "main"),
+        ];
+        for (name, title, season, episode, kind) in table {
+            let r = p(name);
+            assert_eq!((r.title.as_str(), r.season, r.episode, r.episode_kind.as_str()), (*title, *season, *episode, *kind), "{name}");
+        }
+    }
     #[test]
     fn keys() {
         assert_eq!(title_key("Sousou no Frieren!"), title_key("sousou  NO frieren"));
         assert_eq!(cn_num("十二"), Some(12));
         assert_eq!(cn_num("二十"), Some(20));
+        for (t, n) in [("十", 10), ("九十九", 99), ("一百", 100), ("百", 100), ("一百零五", 105), ("一百二十三", 123), ("一〇五", 105), ("三千二百", 3200), ("零", 0), ("7", 7)] {
+            assert_eq!(cn_num(t), Some(n), "{t}");
+        }
+        for t in ["", "十百", "十十", "一二十", "百合"] {
+            assert_eq!(cn_num(t), None, "{t}");
+        }
     }
 }
