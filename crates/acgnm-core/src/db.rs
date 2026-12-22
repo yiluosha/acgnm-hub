@@ -284,6 +284,14 @@ const MIGRATIONS: &[&str] = &[
     "#,
     // 7: watched by hand while there was no source, so no media whose progress could say it
     "ALTER TABLE episodes ADD COLUMN watched INTEGER NOT NULL DEFAULT 0;",
+    // 8: what the tracker needs to file an item later. Until now a failed check counted as the first one:
+    // sources that have only ever failed get their first check back, so old items aren't taken for new ones.
+    r#"
+    ALTER TABLE feed_items ADD COLUMN season INTEGER;
+    ALTER TABLE feed_items ADD COLUMN download_url TEXT;
+    UPDATE subscriptions SET last_checked = NULL
+     WHERE last_error <> '' AND NOT EXISTS (SELECT 1 FROM feed_items WHERE subscription_id = subscriptions.id);
+    "#,
 ];
 
 /// A library older than this is copied before it is upgraded, so the user can go back to the previous app.

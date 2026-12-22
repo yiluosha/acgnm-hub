@@ -34,7 +34,7 @@
 - 檢查內容：掃描作品庫資料夾 + 每部作品的追蹤來源。重新掃描時已經認得的檔案不會再分析，只找新增、刪除和移回來的檔案，也不讀影片內容
 - 追蹤來源：YouTube 播放清單／頻道、RSS / Atom feed、任何 yt-dlp 能讀的清單、plugin 片源
 - 有新集數時可以：只通知、自動加入作品庫（串流播放）、自動下載（yt-dlp / 直連）、交給系統預設程式（例如你自己的下載工具）
-- 標題包含／排除規則（regex）、預覽來源、第一次檢查時既有項目只記錄不下載
+- 標題包含／排除規則（regex）、預覽來源、第一次檢查時既有項目只記錄不下載（換了來源網址或規則後也一樣）
 
 **Reader：漫畫、小說、插畫**（見 [`docs/READER.md`](docs/READER.md)）
 - 漫畫：cbz／zip／cbr／rar／7z 或圖片資料夾；單頁、雙頁、上下捲動，右到左或左到右，縮放，頁面縮圖，書籤
@@ -70,7 +70,7 @@ Get-ChildItem -Recurse *.ps1 | Unblock-File   # 解除「從網路下載」的�
 .\scripts\build-windows.ps1
 ```
 
-腳本會：下載 mpv 與 yt-dlp 到 `dist-bin\`、安裝 tauri-cli（第一次）、跑核心測試、編譯，最後在 `dist\` 產出：
+腳本會：下載 mpv、ffmpeg 與 yt-dlp 到 `dist-bin\`、安裝 tauri-cli（第一次）、跑核心測試、編譯，最後在 `dist\` 產出：
 - `ACGNM Hub_0.1.0_x64-setup.exe`：安裝程式（裝在使用者資料夾，不需要系統管理員）
 - `ACGNM-Hub-portable.zip`：免安裝版，資料存在程式旁的 `data\`
 - `ACGNM-Hub-portable\`：同一份免安裝版，已解壓縮
@@ -118,7 +118,7 @@ Get-ChildItem -Recurse *.ps1 | Unblock-File   # 解除「從網路下載」的�
 | Visual Studio C++ Build Tools、Windows SDK | Visual Studio 的安裝位置 |
 | Tauri 打包工具（NSIS） | 通常在 `%LOCALAPPDATA%\tauri\` |
 
-mpv 與 yt-dlp（`dist-bin\`）、編譯中間檔（`target\`，會很大，可用 `cargo clean` 清掉）和成品（`dist\`）都在專案資料夾裡。
+mpv、ffmpeg 與 yt-dlp（`dist-bin\`）、編譯中間檔（`target\`，會很大，可用 `cargo clean` 清掉）和成品（`dist\`）都在專案資料夾裡。
 
 ## 專案結構
 
@@ -135,4 +135,4 @@ scripts/            Windows 建置腳本
 
 ## 授權
 
-本專案程式碼 MIT。mpv（GPL/LGPL）與 yt-dlp（Unlicense）是以獨立程式方式呼叫，各自依其授權。
+本專案程式碼 MIT。mpv、ffmpeg（GPL/LGPL）與 yt-dlp（Unlicense）是以獨立程式方式呼叫，各自依其授權。

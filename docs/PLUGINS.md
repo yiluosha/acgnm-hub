@@ -18,7 +18,7 @@
 }
 ```
 
-- `command`：在 plugin 資料夾裡執行的指令。可以是 `["mysite.exe"]`、`["node", "index.js"]`、`["python", "main.py"]`（Windows 上若 `python` 指到 Microsoft Store，改用 `["py", "-3", "main.py"]`）。
+- `command`：在 plugin 資料夾裡執行的指令。執行檔先在 plugin 資料夾裡找，沒有才用 PATH 裡的。可以是 `["mysite.exe"]`、`["node", "index.js"]`、`["python", "main.py"]`（Windows 上若 `python` 指到 Microsoft Store，改用 `["py", "-3", "main.py"]`）。
 - `handles`：符合這些 regex 的網址會交給這個 plugin。plugin 比內建的通用網址片源優先。
 - `capabilities`：支援哪些方法。
 
@@ -31,6 +31,8 @@
 ← {"result": {"uri": "https://cdn.mysite.tv/123.m3u8", "title": "第 5 集", "headers": [["Referer", "https://mysite.tv/"]], "externalPage": false}}
 ```
 
+輸入和輸出都是 UTF-8。Python 不必另外設定，App 會替它設好 `PYTHONUTF8` 和 `PYTHONIOENCODING`；其他語言在 Windows 上可能預設用系統字碼頁，請自己指定 UTF-8，否則中日文標題會變成亂碼。
+
 錯誤時回 `{"error": "說明"}`。
 
 | method | params | result |
@@ -38,7 +40,7 @@
 | `resolve` | `{url}` | `{uri, title, headers, externalPage}` — `uri` 給 mpv 播放；`externalPage: true` 表示改用 App 內的網頁視窗開 `uri` |
 | `list` | `{url}` | `RemoteItem[]` — 系列／播放清單的集數，「追蹤新集數」用這個偵測新集 |
 | `search` | `{query}` | `RemoteItem[]` |
-| `download` | `{item, dir}` | 下載後檔案的完整路徑（字串） |
+| `download` | `{item, dir}` | 下載後檔案的完整路徑（字串）；檔案不存在會當成下載失敗 |
 
 `RemoteItem`：
 

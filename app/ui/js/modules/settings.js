@@ -169,7 +169,7 @@ export async function renderSettings(page, params = {}) {
       row('ACGNM Hub', `版本 ${info.version} · ${info.platform}`, h('span')),
       row('資料位置', info.dataDir, h('button.btn.sm', { onclick: () => call('system.openPath', { path: info.dataDir }) }, '開啟')),
       row('播放核心', info.binDir ? `mpv / yt-dlp：${info.binDir}` : 'mpv / yt-dlp：使用系統 PATH', h('span')),
-      row('授權', '本程式 MIT。mpv（GPL/LGPL）與 yt-dlp（Unlicense）各自授權，以獨立程式方式呼叫。', h('span')),
+      row('授權', '本程式 MIT。mpv、ffmpeg（GPL/LGPL）與 yt-dlp（Unlicense）各自授權，以獨立程式方式呼叫。', h('span')),
     ));
   }
 }

@@ -10,7 +10,7 @@ Set-Location $root
 Get-ChildItem -Path $root -Recurse -File -Include *.ps1, *.cmd -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
 
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { throw 'Rust is not installed. Get it from https://rustup.rs' }
-if (-not (Test-Path 'dist-bin\mpv.exe') -or -not (Test-Path 'dist-bin\yt-dlp.exe')) { & "$PSScriptRoot\fetch-deps.ps1" }
+if (@('mpv.exe', 'ffmpeg.exe', 'yt-dlp.exe') | Where-Object { -not (Test-Path "dist-bin\$_") }) { & "$PSScriptRoot\fetch-deps.ps1" }
 
 function Invoke-Native([string]$what, [scriptblock]$cmd) {
   & $cmd

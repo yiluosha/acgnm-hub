@@ -125,7 +125,7 @@ trait Provider {
 ```
 
 - **local**：本機檔案。
-- **youtube**：yt-dlp（`-J --flat-playlist` 讀清單，播放走 mpv 的 ytdl_hook，下載走 yt-dlp）。
+- **youtube**：yt-dlp（`-J --flat-playlist` 讀清單，播放走 mpv 的 ytdl_hook，下載走 yt-dlp，影像和聲音由內附的 ffmpeg 合併；沒有 ffmpeg 時改抓影音合一的格式）。
 - **url**：任何 yt-dlp / mpv 支援的網址（直接串流）。
 - **plugin**：「任意 online 片源」的接口。`plugins/<id>/plugin.json` 宣告一個可執行檔，App 以 stdin/stdout 一行一個 JSON-RPC 呼叫（`info` / `can_handle` / `resolve` / `list` / `search`）。任何語言都能寫，範例在 `plugins/example-python/`。
 - **bahamut（巴哈姆特動畫瘋）**：動畫瘋的影片要看廣告、串流有加密與裝置驗證，用第三方 player 抓流等於繞過它的保護與廣告機制，很可能違反其服務條款，所以**不做抓流**。做法：作品可以掛動畫瘋的網址，點播放就用內建的獨立視窗開官方頁面播放（廣告照看），集數與續播進度、評分、留言照樣在本 app 記錄。
@@ -141,7 +141,7 @@ trait Provider {
 | RSS / Atom feed（你自己選的來源） | 讀 feed，依標題規則（關鍵字、regex）比對集數 | 加入 library、下載直連影片、或把連結交給系統預設程式（例如你的下載工具） |
 | Plugin | plugin 的 `list` | 同上 |
 
-規則：標題比對 + 從標題解析集數，已看過/已存在的集數不重複處理。抓到的項目先進「新集數」收件匣，可設定自動處理或手動確認。
+規則：標題比對 + 從標題解析集數，已看過/已存在的集數不重複處理。第一次**成功**的檢查是 baseline，那時已有的項目只記錄；換了來源網址或標題規則後，下一次檢查重新算 baseline。標題沒有集數的項目各自成一集，不會併在一起。抓到的項目先進「新集數」收件匣，可設定自動處理或手動確認。
 
 ## 8. UI ↔ 核心的介面
 

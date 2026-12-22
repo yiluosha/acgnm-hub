@@ -256,7 +256,7 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
         "tools.updateYtdlp" => {
             // yt-dlp needs frequent updates to keep up with site changes.
             let tools = st.providers().tools.clone();
-            let out = acgnm_core::provider::quiet_command(&tools.ytdlp).arg("-U").output().map_err(|e| anyhow!("無法執行 yt-dlp：{e}"))?;
+            let out = tools.ytdlp_command().arg("-U").output().map_err(|e| anyhow!("無法執行 yt-dlp：{e}"))?;
             let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
             v(text.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("").to_string())
         }
@@ -285,22 +285,11 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
             let providers = st.providers();
             let p = providers.for_url(&url)?;
             let items = p.list(&url)?;
-            let title = opt::<String>(a, "title")?.unwrap_or_else(|| "未命名播放清單".into());
-            let s = st.store();
-            let w = s.create_work(&opt::<String>(a, "kind")?.unwrap_or("anime".into()), &title)?;
-            let sub = Subscription { work_id: w.id, provider: p.info().id, url: url.clone(), action: "add".into(), enabled: true, ..Default::default() };
-            let sub = s.save_subscription(&sub)?;
-            let mut next_no = 1.0;
-            for it in &items {
-                let mut it = it.clone();
-                if it.episode.is_none() {
-                    it.episode = Some(next_no);
-                }
-                next_no = it.episode.unwrap_or(next_no) + 1.0;
-                s.add_remote_item(&sub, &it, &p.info().id, &it.url, false)?;
-            }
-            acgnm_core::tracker::apply(&s, &sub, items)?;
-            v(json!({ "workId": w.id, "count": next_no as i64 - 1 }))
+            let count = items.len();
+            let title = opt::<String>(a, "title")?.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "未命名播放清單".into());
+            let kind = opt::<String>(a, "kind")?.unwrap_or("anime".into());
+            let id = acgnm_core::tracker::import(&st.store(), &p.info().id, &url, &kind, &title, items)?;
+            v(json!({ "workId": id, "count": count }))
         }
 
         // ── tracker (自動抓新集數) ──
@@ -336,25 +325,12 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
                 }
                 "download" => v(tracker_task::download_item(app, id)?),
                 "add" | "play" => {
-                    let mid = {
-                        let s = st.store();
-                        let item = s.get_feed_item(id)?;
-                        if let Some(m) = item.media_id {
-                            m
-                        } else {
-                            let sub = s.get_subscription(item.subscription_id)?;
-                            let remote = acgnm_core::provider::RemoteItem { guid: item.guid.clone(), title: item.title.clone(), url: item.url.clone(), episode: item.episode, ..Default::default() };
-                            let source = if sub.provider == "feed" { "url".to_string() } else { sub.provider.clone() };
-                            let mid = s.add_remote_item(&sub, &remote, &source, &item.url, true)?;
-                            s.conn.execute("UPDATE feed_items SET status='added', media_id=?2 WHERE id=?1", rusqlite_params(id, mid))?;
-                            mid
-                        }
-                    };
+                    let mid = acgnm_core::tracker::add_found(&st.store(), id)?;
                     if action == "play" { player::play(app, mid, None) } else { v(mid) }
                 }
                 "open" => {
                     let item = st.store().get_feed_item(id)?;
-                    app.opener().open_url(&item.url, None::<&str>)?;
+                    app.opener().open_url(item.download_url.as_ref().unwrap_or(&item.url), None::<&str>)?;
                     ok()
                 }
                 _ => bail!("未知的動作 {action}"),
@@ -382,23 +358,16 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
         "meta.search" => meta::search(&arg::<String>(a, "q")?, &opt::<String>(a, "kind")?.unwrap_or("anime".into())),
         "meta.apply" => {
             let work_id: i64 = arg(a, "workId")?;
-            let (m, cover) = meta::fetch_for_apply(arg(a, "anilistId")?, &st.paths.covers_dir, work_id)?;
+            let (m, cover) = meta::fetch_for_apply(arg(a, "anilistId")?, &st.paths.covers_dir, &format!("w{work_id}"))?;
             let s = st.store();
             meta::apply(&s, work_id, &m, cover, opt::<bool>(a, "genres")?.unwrap_or(true))
         }
         "meta.addRelated" => {
-            // Create a work for a related AniList entry and link it.
+            // Create a work for a related AniList entry and link it. The network comes first: it is what fails.
             let work_id: i64 = arg(a, "workId")?;
-            let al: i64 = arg(a, "anilistId")?;
-            let new_id = {
-                let s = st.store();
-                let w = s.create_work(&opt::<String>(a, "kind")?.unwrap_or("anime".into()), &arg::<String>(a, "title")?)?;
-                s.set_relation(work_id, w.id, &arg::<String>(a, "relation")?)?;
-                w.id
-            };
-            let (m, cover) = meta::fetch_for_apply(al, &st.paths.covers_dir, new_id)?;
-            meta::apply(&st.store(), new_id, &m, cover, true)?;
-            v(new_id)
+            let (m, cover) = meta::fetch_for_apply(arg(a, "anilistId")?, &st.paths.covers_dir, &format!("w{work_id}-rel"))?;
+            let kind = opt::<String>(a, "kind")?.unwrap_or("anime".into());
+            v(meta::add_related(&st.store(), work_id, &kind, &arg::<String>(a, "title")?, &arg::<String>(a, "relation")?, &m, cover)?)
         }
 
         // ── window & system ──
@@ -448,10 +417,6 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
             None => acgnm_core::api::dispatch(&st.store(), method, a).unwrap_or_else(|| Err(anyhow!("未知的 API：{method}"))),
         },
     }
-}
-
-fn rusqlite_params(a: i64, b: i64) -> [i64; 2] {
-    [a, b]
 }
 
 fn main_window(app: &AppHandle) -> Result<tauri::WebviewWindow> {
