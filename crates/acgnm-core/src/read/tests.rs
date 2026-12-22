@@ -375,6 +375,38 @@ fn tar() -> Option<&'static str> {
     std::process::Command::new(tar).arg("--version").output().is_ok_and(|o| o.status.success()).then_some(tar)
 }
 
+/// The unpacked copy of an open book may be thrown away for others, or by hand; the book still opens.
+#[test]
+fn unpacked_books_stay_readable() {
+    let Some(tar) = tar() else { return };
+    let t = tempfile::tempdir().unwrap();
+    let s = store();
+    put(&t.path().join("1.png"), &picture(6, 9));
+    put(&t.path().join("2.png"), &picture(6, 9));
+    let books: Vec<Media> = (0..OPEN_BOOKS + 1)
+        .map(|i| {
+            let p = t.path().join(format!("{i}.cbt"));
+            assert!(std::process::Command::new(tar).arg("-cf").arg(&p).arg("-C").arg(t.path()).args(["1.png", "2.png"]).status().unwrap().success());
+            s.reading_media(&p, "pages").unwrap()
+        })
+        .collect();
+    let shelf = Shelf::new(t.path().join("cache"));
+    for m in &books[..OPEN_BOOKS] {
+        shelf.picture(m, 0).unwrap();
+    }
+    shelf.picture(&books[0], 1).expect("the first of six");
+    // It was read again just now, so another one goes.
+    shelf.picture(&books[OPEN_BOOKS], 0).unwrap();
+    let copies = || std::fs::read_dir(t.path().join("cache/unpacked")).unwrap().count();
+    assert_eq!(copies(), OPEN_BOOKS);
+    assert!(lock(&shelf.books).iter().all(|b| matches!(&*b.1, Book::Pages(p) if p.still_there())));
+    for m in &books {
+        shelf.picture(m, 1).unwrap();
+    }
+    std::fs::remove_dir_all(t.path().join("cache")).unwrap();
+    shelf.picture(&books[OPEN_BOOKS], 1).expect("unpacked again");
+}
+
 /// rar/7z/tar go through the system's bsdtar; skipped where it isn't installed.
 #[test]
 fn unpacks_with_tar() {

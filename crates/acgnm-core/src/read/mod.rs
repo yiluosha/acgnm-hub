@@ -76,6 +76,8 @@ pub struct Shelf {
 }
 
 const THUMBS_AT_ONCE: usize = 3;
+/// Books kept in memory, and archives kept unpacked.
+const OPEN_BOOKS: usize = 6;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -94,6 +96,9 @@ impl Shelf {
         let mut b = lock(&self.books);
         let i = b.iter().position(|x| x.0 == key)?;
         let x = b.remove(i);
+        if matches!(&*x.1, Book::Pages(p) if !p.still_there()) {
+            return None;
+        }
         let book = x.1.clone();
         b.push(x);
         Some(book)
@@ -122,7 +127,7 @@ impl Shelf {
         });
         let mut b = lock(&self.books);
         b.push((key, book.clone()));
-        if b.len() > 6 {
+        if b.len() > OPEN_BOOKS {
             b.remove(0);
         }
         Ok(book)

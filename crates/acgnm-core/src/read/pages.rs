@@ -58,12 +58,15 @@ enum Source {
 pub struct Pages {
     pub pages: Vec<Page>,
     source: Source,
+    /// Folder in the cache the files were unpacked to.
+    unpacked: Option<PathBuf>,
 }
 
 impl Pages {
     /// `path`: an archive, a folder of images, or one image (with its siblings if it belongs to a set).
     pub fn open(path: &Path, cache: &Path) -> Result<Self> {
         let e = ext(path);
+        let mut unpacked = None;
         let source = if path.is_dir() {
             Source::Files(images_in(path)?)
         } else if ZIP_EXTS.contains(&e.as_str()) {
@@ -79,18 +82,27 @@ impl Pages {
             list.sort_by(|a, b| natural_cmp(&a.0, &b.0));
             Source::Zip(path.to_path_buf(), list.into_iter().map(|x| x.1).collect())
         } else if TAR_EXTS.contains(&e.as_str()) {
-            Source::Files(walk_images(&unpack(path, cache)?)?)
+            let dir = unpack(path, cache)?;
+            let files = walk_images(&dir)?;
+            unpacked = Some(dir);
+            Source::Files(files)
         } else if is_image(&path.to_string_lossy()) {
             Source::Files(image_set(path))
         } else {
             bail!("不支援的格式：{}", if e.is_empty() { "沒有副檔名" } else { &e });
         };
-        let mut book = Pages { pages: vec![], source };
+        let mut book = Pages { pages: vec![], source, unpacked };
         book.measure();
         if book.pages.is_empty() {
             bail!("裡面沒有找到圖片");
         }
         Ok(book)
+    }
+
+    /// Whether the files are still there; false once an unpacked copy was thrown away. Asking counts as reading:
+    /// it makes the copy the last one to go.
+    pub fn still_there(&self) -> bool {
+        self.unpacked.as_ref().is_none_or(|d| touch(&d.join(".done")))
     }
 
     /// Page sizes from the image headers, for laying out double pages and long strips before they load.
@@ -238,8 +250,7 @@ fn unpack(path: &Path, cache: &Path) -> Result<PathBuf> {
     let root = cache.join("unpacked");
     let dir = root.join(format!("{:016x}", stamp(path)));
     let done = dir.join(".done");
-    if done.is_file() {
-        let _ = std::fs::write(&done, b""); // its age decides what is thrown away first
+    if touch(&done) {
         return Ok(dir);
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -288,11 +299,17 @@ fn unpack(path: &Path, cache: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Renew the mark of a finished unpacked copy, whose age decides what is thrown away first. False: there is none.
+fn touch(done: &Path) -> bool {
+    // Writing nothing into an empty file would leave its time as it was on Windows.
+    File::options().write(true).open(done).map(|f| f.set_modified(std::time::SystemTime::now())).is_ok()
+}
+
 fn tree_size(dir: &Path) -> u64 {
     walkdir::WalkDir::new(dir).into_iter().flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
 }
 
-/// Keep the unpacked copies of the few archives read last.
+/// Keep the unpacked copies of the few archives read last, as many as `Shelf` keeps open.
 fn trim_unpacked(root: &Path, keep: &Path) {
     let Ok(rd) = std::fs::read_dir(root) else { return };
     let mut dirs: Vec<(std::time::SystemTime, PathBuf)> = rd
@@ -302,7 +319,7 @@ fn trim_unpacked(root: &Path, keep: &Path) {
         .map(|p| (std::fs::metadata(p.join(".done")).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH), p))
         .collect();
     dirs.sort();
-    while dirs.len() > 4 {
+    while dirs.len() >= super::OPEN_BOOKS {
         let _ = std::fs::remove_dir_all(dirs.remove(0).1);
     }
 }
