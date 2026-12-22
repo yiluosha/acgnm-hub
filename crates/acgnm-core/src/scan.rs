@@ -1,9 +1,9 @@
 //! Library folder scanner: walks folders, parses filenames and files new videos into works/seasons/episodes.
 
 use crate::library::{episode_label, Store};
-use crate::parse::{is_video_ext, parse_filename, parse_folder_title};
+use crate::parse::{folder_season, is_extras_folder, is_generic_folder, is_video_ext, parse_filename, parse_folder_title};
 use anyhow::Result;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -237,6 +237,35 @@ pub fn scan_with(store: &Store, roots: &[PathBuf], opt: &ScanOptions) -> Result<
     Ok(rep)
 }
 
+/// The show a file belongs to by its name. The comic or novel of the same name is another work.
+fn find_work(store: &Store, title: &str) -> Result<Option<i64>> {
+    Ok(store
+        .conn
+        .query_row(
+            "SELECT k.work_id FROM work_keys k JOIN works w ON w.id=k.work_id
+             WHERE k.key=?1 AND w.kind NOT IN ('comic','novel','illustration') ORDER BY w.kind IN ('anime','movie') DESC, w.id LIMIT 1",
+            [crate::parse::title_key(title)],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// What the scanned folder itself is called, for when it is one show's own folder ("Frieren", "Frieren/Season 1").
+fn root_names(root: &Path) -> Vec<String> {
+    let mut out = vec![];
+    for name in root.ancestors().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()) {
+        if is_generic_folder(&name) {
+            break;
+        }
+        let part = folder_season(&name).is_some() || is_extras_folder(&name);
+        out.push(name);
+        if !part {
+            break;
+        }
+    }
+    out
+}
+
 type Filed = (Option<i64>, Option<NewEpisode>);
 
 fn file_one(store: &Store, root: &Path, path: &Path, opt: &ScanOptions) -> Result<Option<Filed>> {
@@ -249,7 +278,13 @@ fn file_one(store: &Store, root: &Path, path: &Path, opt: &ScanOptions) -> Resul
         .map(|p| p.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect())
         .unwrap_or_default();
     let hint: Vec<&str> = dirs.iter().rev().map(|s| s.as_str()).collect();
-    let parsed = parse_filename(&file_name, &hint);
+    let mut parsed = parse_filename(&file_name, &hint);
+    // "Frieren/01.mkv" with Frieren itself added: only the folder says which show it is.
+    let own = root_names(root);
+    let with_root = parse_filename(&file_name, &hint.iter().copied().chain(own.iter().map(|s| s.as_str())).collect::<Vec<_>>());
+    if with_root.title != parsed.title {
+        parsed = with_root;
+    }
     let top_folder_title = dirs.first().map(|d| parse_folder_title(d)).filter(|t| !t.is_empty());
 
     let mut candidates: Vec<String> = vec![];
@@ -272,7 +307,7 @@ fn file_one(store: &Store, root: &Path, path: &Path, opt: &ScanOptions) -> Resul
     }
     let mut work_id = None;
     for c in &candidates {
-        if let Some(w) = store.find_work_by_title(c)? {
+        if let Some(w) = find_work(store, c)? {
             work_id = Some(w);
             break;
         }
@@ -424,6 +459,11 @@ mod tests {
         assert_eq!(store.work_detail(fr.id).unwrap().seasons[0].episodes.len(), before - 1);
     }
 
+    fn titles(s: &Store) -> Vec<(String, String)> {
+        let mut v: Vec<_> = s.list_works(&Default::default()).unwrap().into_iter().map(|w| (w.kind, w.title)).collect();
+        v.sort();
+        v
+    }
     /// "season/kind/number × files" of every episode of the only work with this title and kind.
     fn episodes(s: &Store, kind: &str, title: &str) -> Vec<String> {
         let id = s.conn.query_row("SELECT id FROM works WHERE kind=?1 AND title=?2", [kind, title], |r| r.get(0)).unwrap();
@@ -478,6 +518,65 @@ mod tests {
         std::fs::rename(&target, dir.path().join("away")).unwrap();
         let rep = scan_folders(&store, &[r.clone()], false).unwrap();
         assert_eq!((rep.missing, rep.errors.len()), (0, 1), "{rep:?}");
+    }
+
+    #[test]
+    fn a_comic_of_the_same_name_is_another_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(db::open_memory().unwrap());
+        let comic = store.create_work("comic", "Frieren").unwrap();
+        let vol = store.add_season(comic.id, None, "", "volume").unwrap();
+        store.add_episode(vol.id, Some(1.0), "", "main").unwrap();
+        touch(&dir.path().join("Frieren - 01.mkv"));
+        scan_folders(&store, &[dir.path().to_path_buf()], false).unwrap();
+        assert_eq!(titles(&store), [("anime".into(), "Frieren".into()), ("comic".into(), "Frieren".into())]);
+        assert_eq!(episodes(&store, "comic", "Frieren"), ["1/main/1×0"]);
+        assert_eq!(episodes(&store, "anime", "Frieren"), ["1/main/1×1"]);
+    }
+
+    #[test]
+    fn a_shows_own_folder_names_it() {
+        let scan = |root: &str, files: &[&str]| {
+            let dir = tempfile::tempdir().unwrap();
+            let r = dir.path().join(root);
+            files.iter().for_each(|f| touch(&r.join(f)));
+            let store = Store::new(db::open_memory().unwrap());
+            scan_folders(&store, &[r], false).unwrap();
+            store
+        };
+        let anime = |t: &str| ("anime".to_string(), t.to_string());
+        let s = scan("Frieren", &["01.mkv", "EP02.mkv", "第03話 人を殺す魔法.mkv", "#04.mkv", "NCOP1.mkv", "Season 2/01.mkv", "SP/01.mkv"]);
+        assert_eq!(titles(&s), [anime("Frieren")]);
+        assert_eq!(episodes(&s, "anime", "Frieren"), ["1/main/1×1", "1/main/2×1", "1/main/3×1", "1/main/4×1", "2/main/1×1", "0/sp/1×1", "0/op/1×1"]);
+        let s = scan("Frieren/Season 2", &["01.mkv", "02.mkv"]);
+        assert_eq!(episodes(&s, "anime", "Frieren"), ["2/main/1×1", "2/main/2×1"]);
+        let s = scan("[VCB-Studio] Frieren 第二季 [Ma10p_1080p]", &["01.mkv"]);
+        assert_eq!(episodes(&s, "anime", "Frieren"), ["2/main/1×1"]);
+        // A shelf's name is no show's, and a name that says which show it is wins.
+        assert_eq!(titles(&scan("Anime", &["01.mkv", "Frieren - 01.mkv"])), [anime("01"), anime("Frieren")]);
+        assert_eq!(titles(&scan("Downloads", &["第05話 葬送的芙莉蓮.mkv"])), [anime("葬送的芙莉蓮")]);
+        assert_eq!(titles(&scan("My shelf", &["Frieren - 01.mkv", "Bocchi/01.mkv"])), [anime("Bocchi"), anime("Frieren")]);
+    }
+
+    #[test]
+    fn title_words_and_episode_titles_keep_one_work() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in [
+            "Trailer Park Boys S01E01.mkv",
+            "Trailer Park Boys S02E01.mkv",
+            "葬送的芙莉蓮 第01話 冒険の終わり.mp4",
+            "葬送的芙莉蓮 第02話 別に魔法じゃなくたって.mp4",
+            "Yuru Camp #01.mkv",
+            "Yuru Camp #02.mkv",
+        ] {
+            touch(&dir.path().join(f));
+        }
+        let store = Store::new(db::open_memory().unwrap());
+        scan_folders(&store, &[dir.path().to_path_buf()], false).unwrap();
+        assert_eq!(titles(&store).len(), 3);
+        assert_eq!(episodes(&store, "anime", "Trailer Park Boys"), ["1/main/1×1", "2/main/1×1"]);
+        assert_eq!(episodes(&store, "anime", "葬送的芙莉蓮"), ["1/main/1×1", "1/main/2×1"]);
+        assert_eq!(episodes(&store, "anime", "Yuru Camp"), ["1/main/1×1", "1/main/2×1"]);
     }
 
     /// A new file must be found even when the folder's timestamp didn't move (Windows can report the
