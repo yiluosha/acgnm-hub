@@ -6,7 +6,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const SHIFT = 'acgnm.reader.shift'; // volumes whose double pages start one page later
 
 /**
- * host: { book, mediaId, opt(name), kind, moved(position, {end}), atEnd(), atStart(), toggleBars(), endCard(), menu(event, page) }
+ * host: { book, mediaId, opt(name), kind, moved(position, {end}), atEnd(), atStart(), toggleBars(), endCard(), menu(event, page), redraw() }
  */
 export function pagesView(host) {
   const { book, mediaId } = host;
@@ -22,7 +22,7 @@ export function pagesView(host) {
   let mode = null; // single | double | scroll
   let token = 0;
   let page = Math.min(Math.max(0, host.start || 0), Math.max(0, n - 1));
-  let ro = null, io = null;
+  let ro = null, io = null, gone = false;
 
   const shifts = () => { try { return JSON.parse(localStorage.getItem(SHIFT)) || {}; } catch { return {}; } };
   let shift = !!shifts()[mediaId];
@@ -32,8 +32,9 @@ export function pagesView(host) {
     const m = host.opt('mode');
     if (m && m !== 'auto') return m;
     if (host.kind === 'illustration' && n < 2) return 'single';
-    const r = pages.map((_, i) => ratio(i)).sort((a, b) => a - b);
-    if (n > 1 && r[n >> 1] < 0.45) return 'scroll'; // long strips
+    // Only sizes that are known; a few are enough when they had to be measured.
+    const r = pages.map((_, i) => i).filter((i) => pages[i].w || measured.has(i)).map(ratio).sort((a, b) => a - b);
+    if (n > 1 && r.length >= Math.min(3, n) && r[r.length >> 1] < 0.45) return 'scroll'; // long strips
     if (host.kind === 'illustration') return 'single';
     return n > 2 && root.clientWidth > root.clientHeight * 1.12 ? 'double' : 'single';
   }
@@ -42,6 +43,7 @@ export function pagesView(host) {
   const stage = h('div.rd-stage');
   const canvas = h('div.rd-canvas');
   let spreads = [], cur = 0;
+  let aim = 0; // the page the current spread was opened for
   let z = 1, x = 0, y = 0, base = { w: 1, h: 1 };
   const cache = new Map(); // page → Image, so the next ones appear at once
 
@@ -65,21 +67,31 @@ export function pagesView(host) {
       img.decoding = 'async';
       img.src = url(i);
       img.ready = img.decode().then(() => {
-        if (!pages[i].w && img.naturalWidth) { measured.set(i, { w: img.naturalWidth, h: img.naturalHeight }); layout(); }
+        if (!pages[i].w && img.naturalWidth) { measured.set(i, { w: img.naturalWidth, h: img.naturalHeight }); remeasure(); }
       }).catch(() => { img.failed = true; });
       cache.set(i, img);
     }
     return img;
+  }
+  /** A size came in: pages may pair differently now, or turn out to be a long strip. */
+  function remeasure() {
+    if (gone || mode === 'scroll') return;
+    if (pickMode() !== mode) { apply(aim); return host.redraw(); }
+    const was = String(spreads[cur]);
+    buildSpreads();
+    cur = spreadOf(aim);
+    if (String(spreads[cur]) === was) layout(); else showSpread(cur, 0, 'start', aim);
   }
   function trim() {
     const near = new Set([-2, -1, 0, 1, 2, 3].flatMap((d) => spreads[cur + d] || []));
     for (const i of cache.keys()) if (!near.has(i)) cache.delete(i);
   }
 
-  async function showSpread(k, from = 0, corner = 'start') {
+  async function showSpread(k, from = 0, corner = 'start', want = null) {
     const my = ++token;
     cur = Math.min(Math.max(0, k), spreads.length - 1);
     page = spreads[cur][0];
+    aim = want ?? (from < 0 ? spreads[cur].at(-1) : page);
     report();
     const imgs = spreads[cur].map(load);
     const all = Promise.all(imgs.map((i) => i.ready));
@@ -308,7 +320,7 @@ export function pagesView(host) {
     } else {
       if (changed) { io?.disconnect(); clear(root).append(stage); }
       buildSpreads();
-      showSpread(spreadOf(keep));
+      showSpread(spreadOf(keep), 0, 'start', keep);
     }
   }
 
@@ -329,7 +341,7 @@ export function pagesView(host) {
       });
       ro.observe(root);
     },
-    destroy() { token++; ro?.disconnect(); io?.disconnect(); cache.clear(); strip.replaceChildren(); },
+    destroy() { gone = true; token++; ro?.disconnect(); io?.disconnect(); cache.clear(); strip.replaceChildren(); },
     position: () => page,
     label(p = page) {
       const s = p === page && mode === 'double' ? spreads[cur] : [p];
@@ -338,7 +350,7 @@ export function pagesView(host) {
     goTo(p) {
       p = Math.min(n - 1, Math.max(0, Math.round(p)));
       if (mode === 'scroll') strip.scrollTop = cells[p].offsetTop;
-      else { const k = spreadOf(p); showSpread(k, Math.sign(k - cur)); }
+      else { const k = spreadOf(p); showSpread(k, Math.sign(k - cur), 'start', p); }
     },
     forward() {
       if (mode === 'scroll') { stripEnd() && strip.scrollTop + strip.clientHeight >= strip.scrollHeight - 4 ? host.atEnd() : strip.scrollBy({ top: strip.clientHeight * 0.86, behavior: host.opt('animate') ? 'smooth' : 'auto' }); return; }

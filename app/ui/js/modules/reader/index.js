@@ -99,7 +99,7 @@ export async function openBook(mediaId, { at, share, fromEnd = false } = {}) {
   start = Math.min(Math.max(0, start || 0), Math.max(0, book.total - 1));
   const host = {
     book, mediaId, opt, start, kind: ctx.work?.kind || (book.text ? 'novel' : ctx.media.format === 'image' ? 'illustration' : 'comic'),
-    pair: () => R.pair, moved, atEnd, atStart, toggleBars, endCard: () => endCard(true), menu: pageMenu, fontSize, pinStep,
+    pair: () => R.pair, moved, atEnd, atStart, toggleBars, endCard: () => endCard(true), menu: pageMenu, fontSize, pinStep, redraw: drawSeek,
   };
   R.kind = host.kind;
   R.pos = start;
