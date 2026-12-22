@@ -398,10 +398,15 @@ impl Store {
             args.push(V::Integer(c));
         }
         if let Some(q) = f.query.as_ref().map(|q| q.trim()).filter(|q| !q.is_empty()) {
-            let like = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
-            let key = format!("%{}%", title_key(q));
-            wh.push("(w.title LIKE ? ESCAPE '\\' OR w.title_native LIKE ? ESCAPE '\\' OR w.title_alt LIKE ? ESCAPE '\\' OR w.id IN (SELECT work_id FROM work_keys WHERE key LIKE ?))".into());
-            args.extend([V::Text(like.clone()), V::Text(like.clone()), V::Text(like), V::Text(key)]);
+            let like = like(q);
+            // Nothing is left of a symbol like ★ in a key, and an empty key would match every work.
+            let key = title_key(q);
+            let by_key = if key.is_empty() { "" } else { " OR w.id IN (SELECT work_id FROM work_keys WHERE key LIKE ?)" };
+            wh.push(format!("(w.title LIKE ? ESCAPE '\\' OR w.title_native LIKE ? ESCAPE '\\' OR w.title_alt LIKE ? ESCAPE '\\'{by_key})"));
+            args.extend([V::Text(like.clone()), V::Text(like.clone()), V::Text(like)]);
+            if !key.is_empty() {
+                args.push(V::Text(format!("%{key}%")));
+            }
         }
         if let Some(m) = f.min_score {
             wh.push("r.score >= ?".into());
@@ -1418,9 +1423,9 @@ impl Store {
     // ───────────────────────── creators ─────────────────────────
 
     pub fn list_creators(&self, query: Option<&str>) -> Result<Vec<Creator>> {
-        let q = format!("%{}%", query.unwrap_or("").trim());
+        let q = like(query.unwrap_or("").trim());
         let mut st = self.conn.prepare(
-            "SELECT id, name, name_native, kind, note FROM creators WHERE name LIKE ?1 OR name_native LIKE ?1 ORDER BY name COLLATE NOCASE LIMIT 500",
+            "SELECT id, name, name_native, kind, note FROM creators WHERE name LIKE ?1 ESCAPE '\\' OR name_native LIKE ?1 ESCAPE '\\' ORDER BY name COLLATE NOCASE LIMIT 500",
         )?;
         let rows = st.query_map([q], row_creator)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1729,6 +1734,11 @@ impl Store {
 
 fn check_target(t: &str) -> Result<()> {
     if TARGET_TYPES.contains(&t) { Ok(()) } else { Err(anyhow!("未知的對象類型 {t}")) }
+}
+
+/// LIKE pattern for "contains", to be used with ESCAPE '\'.
+fn like(q: &str) -> String {
+    format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))
 }
 
 pub fn file_name(uri: &str) -> String {

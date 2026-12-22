@@ -201,3 +201,22 @@ fn null_clears_a_field_and_absent_keeps_it() {
     let x = s.get_season(se.id).unwrap();
     assert_eq!((x.year, x.skip_intro_start, x.skip_intro_end, x.skip_outro_start), (None, None, None, None));
 }
+
+#[test]
+fn searching_a_symbol_finds_only_titles_with_it() {
+    let s = store();
+    s.create_work("anime", "Lucky★Star").unwrap();
+    s.create_work("anime", "Frieren").unwrap();
+    s.create_work("anime", "100% \\o/").unwrap();
+    s.find_or_create_creator("MADHOUSE", "studio").unwrap();
+    let q = |q: &str| {
+        let r = s.search(q).unwrap();
+        (r.works.into_iter().map(|w| w.title).collect::<Vec<_>>(), r.creators.len())
+    };
+    assert_eq!(q("★"), (vec!["Lucky★Star".to_string()], 0));
+    assert_eq!(q("!!!"), (vec![], 0));
+    assert_eq!(q("%"), (vec!["100% \\o/".to_string()], 0));
+    assert_eq!(q("_"), (vec![], 0));
+    assert_eq!(q("\\"), (vec!["100% \\o/".to_string()], 0));
+    assert_eq!(q("lucky star").0, ["Lucky★Star"], "without the symbol it is still found");
+}
