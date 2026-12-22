@@ -4,7 +4,8 @@ use acgnm_core::{db, Store};
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, TryLockError};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 
 pub struct Paths {
@@ -67,6 +68,22 @@ impl AppState {
         Ok(st)
     }
 
+    /// Let go of the library when the app exits, so that `library.db` alone is complete.
+    pub fn close(&self) {
+        self.share.stop();
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.store.try_lock() {
+                Ok(mut s) => return log_err(db::close(&mut s.conn)),
+                Err(TryLockError::Poisoned(e)) => return log_err(db::close(&mut e.into_inner().conn)),
+                Err(TryLockError::WouldBlock) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+                Err(TryLockError::WouldBlock) => break,
+            }
+        }
+        // A long folder scan has the library: put what is saved so far into the file without waiting for it.
+        log_err(db::open_read_only(&self.paths.data_dir.join("library.db")).and_then(|mut c| db::close(&mut c)));
+    }
+
     /// Copy the settings that change library behaviour into the store.
     pub fn apply_rules(&self) {
         let s = self.settings();
@@ -111,6 +128,12 @@ impl AppState {
 
     pub fn setting(&self, key: &str) -> Value {
         self.settings().get(key).cloned().unwrap_or(Value::Null)
+    }
+}
+
+fn log_err(r: Result<()>) {
+    if let Err(e) = r {
+        log::warn!("closing the library failed: {e:#}");
     }
 }
 

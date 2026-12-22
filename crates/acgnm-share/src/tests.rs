@@ -466,3 +466,14 @@ fn reads_books_and_pictures() {
     let w = e.call(&t, "works.list", json!({ "filter": { "kind": "comic" } })).json()[0]["id"].clone();
     assert_eq!(e.call(&t, "read.prefs", json!({ "workId": w, "prefs": { "mode": "scroll" } })).json()["mode"], "scroll");
 }
+
+/// Even if a request is still being worked on, stopping lets go of the library file.
+#[test]
+fn stopping_releases_the_library() {
+    let e = Env::new();
+    let busy = lock(&e.share.running).as_ref().unwrap().state.upgrade().unwrap();
+    lock(&busy.reader).sync_seq().unwrap();
+    e.share.stop();
+    db::close(&mut lock(&e.store).conn).unwrap();
+    assert!(!e.dir.path().join("library.db-wal").exists());
+}

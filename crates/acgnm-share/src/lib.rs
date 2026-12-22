@@ -28,7 +28,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
@@ -132,6 +132,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Running {
     rt: tokio::runtime::Runtime,
     port: u16,
+    state: Weak<State>,
 }
 
 /// Owned by the app for its whole life; the server inside runs only while sharing is on.
@@ -182,8 +183,9 @@ impl Share {
             last_stream: self.last_stream.clone(),
             rt: rt.handle().clone(),
         });
+        let state = Arc::downgrade(&st);
         rt.spawn(accept(listener, st));
-        *running = Some(Running { rt, port });
+        *running = Some(Running { rt, port, state });
         Ok(port)
     }
 
@@ -192,6 +194,10 @@ impl Share {
         *lock(&self.pairing) = None;
         if let Some(r) = lock(&self.running).take() {
             r.rt.shutdown_timeout(Duration::from_millis(500));
+            // A worker that is still busy keeps the state alive, but its connection must not keep the library open.
+            if let Some(st) = r.state.upgrade() {
+                let _ = db::close(&mut lock(&st.reader).conn);
+            }
         }
     }
 

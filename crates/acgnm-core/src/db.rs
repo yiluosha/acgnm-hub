@@ -311,6 +311,14 @@ pub fn open_read_only(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Close the database behind a connection others may still hold; their later calls fail instead of writing.
+/// The write-ahead log goes back into the file first, so `library.db` alone is the whole library.
+pub fn close(conn: &mut Connection) -> Result<()> {
+    let file = std::mem::replace(conn, Connection::open_in_memory()?);
+    let _ = file.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    file.close().map_err(|(_, e)| e.into())
+}
+
 /// A library as an older version of the app left it.
 #[cfg(test)]
 pub fn create_old(path: &Path, version: usize) -> Result<Connection> {
@@ -351,4 +359,33 @@ pub fn now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Store;
+
+    #[test]
+    fn closed_library_is_one_complete_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("library.db");
+        let mut s = Store::new(open(&db).unwrap());
+        let mut reader = open_read_only(&db).unwrap();
+        for i in 0..50 {
+            s.create_work("anime", &format!("W{i}")).unwrap();
+        }
+        reader.query_row("SELECT COUNT(*) FROM works", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert!(dir.path().join("library.db-wal").exists());
+
+        close(&mut reader).unwrap();
+        close(&mut s.conn).unwrap();
+        assert!(!dir.path().join("library.db-wal").exists());
+        assert!(s.create_work("anime", "too late").is_err());
+
+        let copy = dir.path().join("copy.db");
+        std::fs::copy(&db, &copy).unwrap();
+        let n: i64 = open(&copy).unwrap().query_row("SELECT COUNT(*) FROM works", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 50);
+    }
 }
