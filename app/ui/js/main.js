@@ -75,7 +75,7 @@ function buildSidebar() {
     } catch {}
   };
   document.addEventListener('badge-refresh', refreshBadge);
-  refreshBadge();
+  bus.on('route', refreshBadge); // also after every router.refresh(), which follows each change to an item
 }
 
 function wireTitlebar() {
