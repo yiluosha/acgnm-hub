@@ -254,7 +254,7 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
         "tools.updateYtdlp" => {
             // yt-dlp needs frequent updates to keep up with site changes.
             let tools = st.providers().tools.clone();
-            let out = acgnm_core::provider::quiet_command(&tools.ytdlp).arg("-U").output().map_err(|e| anyhow!("無法執行 yt-dlp：{e}"))?;
+            let out = tools.ytdlp_command().arg("-U").output().map_err(|e| anyhow!("無法執行 yt-dlp：{e}"))?;
             let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
             v(text.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("").to_string())
         }

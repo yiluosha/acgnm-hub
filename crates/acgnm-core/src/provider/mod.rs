@@ -44,6 +44,9 @@ pub struct RemoteItem {
     pub published: Option<i64>,
     pub duration: Option<f64>,
     pub thumbnail: Option<String>,
+    /// The listed URL is this one video itself, not a playlist that contains it.
+    #[serde(skip)]
+    pub single: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,13 +80,25 @@ pub trait Provider: Send + Sync {
 #[derive(Debug, Clone, Default)]
 pub struct Tools {
     pub ytdlp: PathBuf,
+    /// Needed to join separate video and audio streams. None: only ready-made files can be downloaded.
+    pub ffmpeg: Option<PathBuf>,
 }
 
 impl Tools {
     pub fn discover(bin_dir: Option<&Path>) -> Self {
         let exe = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
         let ytdlp = bin_dir.map(|d| d.join(exe)).filter(|p| p.exists()).unwrap_or_else(|| PathBuf::from(exe));
-        Tools { ytdlp }
+        let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+        let on_path = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
+        let ffmpeg = bin_dir.map(Path::to_path_buf).into_iter().chain(on_path).map(|d| d.join(exe)).find(|p| p.is_file());
+        Tools { ytdlp, ffmpeg }
+    }
+
+    /// yt-dlp with UTF-8 output: on Windows it otherwise writes to a pipe in the system code page.
+    pub fn ytdlp_command(&self) -> Command {
+        let mut c = quiet_command(&self.ytdlp);
+        c.args(["--encoding", "utf-8"]);
+        c
     }
 }
 
@@ -151,7 +166,7 @@ impl Provider for UrlProvider {
     }
     fn download(&self, item: &RemoteItem, dir: &Path) -> Result<PathBuf> {
         let link = item.download_url.as_deref().unwrap_or(&item.url);
-        if link.starts_with("magnet:") || link.ends_with(".torrent") {
+        if is_torrent(link) {
             bail!("BT 連結請用「交給系統程式開啟」動作，交給你自己的下載工具");
         }
         if looks_like_direct_media(link) {
@@ -159,6 +174,11 @@ impl Provider for UrlProvider {
         }
         youtube::ytdlp_download(&self.tools, link, dir)
     }
+}
+
+/// Links for a BitTorrent client: nothing here can play or download them.
+pub fn is_torrent(link: &str) -> bool {
+    link.starts_with("magnet:") || link.split(['?', '#']).next().unwrap_or(link).ends_with(".torrent")
 }
 
 pub fn looks_like_direct_media(url: &str) -> bool {

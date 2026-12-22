@@ -31,7 +31,7 @@ impl Provider for FeedProvider {
     }
     fn download(&self, item: &RemoteItem, dir: &Path) -> Result<PathBuf> {
         let link = item.download_url.as_deref().unwrap_or(&item.url);
-        if link.starts_with("magnet:") || link.ends_with(".torrent") {
+        if is_torrent(link) {
             bail!("BT 連結請用「交給系統程式開啟」動作");
         }
         if looks_like_direct_media(link) {
@@ -60,7 +60,7 @@ pub fn parse_feed(xml: &str) -> Result<Vec<RemoteItem>> {
             .to_string();
         let enclosure = n
             .children()
-            .find(|c| c.is_element() && c.tag_name().name() == "enclosure")
+            .find(|c| c.is_element() && c.tag_name().name() == "enclosure" && !c.attribute("type").unwrap_or("").starts_with("image/"))
             .and_then(|c| c.attribute("url"))
             .map(String::from);
         let guid = child_text(n, "guid").or_else(|| child_text(n, "id")).map(String::from).unwrap_or_else(|| {
@@ -83,6 +83,7 @@ pub fn parse_feed(xml: &str) -> Result<Vec<RemoteItem>> {
             published,
             duration: None,
             thumbnail: None,
+            single: false,
         });
     }
     Ok(out)
@@ -169,7 +170,7 @@ mod tests {
         let rss = r#"<?xml version="1.0"?><rss><channel><title>x</title>
           <item><title>[Group] Show - 05 [1080p].mkv</title><link>https://example.com/5</link><guid>g5</guid>
             <pubDate>Tue, 05 Mar 2024 12:00:00 +0900</pubDate><enclosure url="https://example.com/5.mkv" type="video/x-matroska"/></item>
-          <item><title>[Group] Show - 06 [1080p].mkv</title><link>magnet:?xt=urn:btih:abc</link></item>
+          <item><title>[Group] Show - 06 [1080p].mkv</title><link>magnet:?xt=urn:btih:abc</link><enclosure url="https://example.com/6.jpg" type="image/jpeg"/></item>
         </channel></rss>"#;
         let items = parse_feed(rss).unwrap();
         assert_eq!(items.len(), 2);
@@ -178,6 +179,7 @@ mod tests {
         assert_eq!(items[0].download_url.as_deref(), Some("https://example.com/5.mkv"));
         assert_eq!(items[0].published, Some(1709607600));
         assert_eq!(items[1].guid, "magnet:?xt=urn:btih:abc");
+        assert_eq!(items[1].download_url, None, "a cover picture is not the video");
         let atom = r#"<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>EP07</title><id>tag:7</id>
            <link href="https://example.com/7"/><published>2024-03-05T03:00:00Z</published></entry></feed>"#;
         let items = parse_feed(atom).unwrap();

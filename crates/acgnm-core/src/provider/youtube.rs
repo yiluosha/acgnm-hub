@@ -72,6 +72,7 @@ fn entry_to_item(e: &Value) -> Option<RemoteItem> {
             .and_then(Value::as_str)
             .or_else(|| e.get("thumbnail").and_then(Value::as_str))
             .map(String::from),
+        single: false,
     })
 }
 
@@ -92,15 +93,19 @@ fn parse_ymd(s: &str) -> Option<i64> {
 }
 
 pub fn ytdlp_list(tools: &Tools, url: &str) -> Result<Vec<RemoteItem>> {
-    let out = quiet_command(&tools.ytdlp)
-        .args(["-J", "--flat-playlist", "--no-warnings", "--ignore-no-formats-error", url])
+    let out = tools
+        .ytdlp_command()
+        .args(["-J", "--flat-playlist", "--no-warnings", "--ignore-no-formats-error", "--", url])
         .output()
         .map_err(|e| anyhow!("無法執行 yt-dlp（{}）：{e}", tools.ytdlp.display()))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         bail!("yt-dlp 讀取失敗：{}", err.lines().last().unwrap_or("未知錯誤"));
     }
-    let v: Value = serde_json::from_slice(&out.stdout)?;
+    Ok(parse_list(&serde_json::from_slice(&out.stdout)?))
+}
+
+fn parse_list(v: &Value) -> Vec<RemoteItem> {
     let mut items = vec![];
     match v.get("entries").and_then(Value::as_array) {
         Some(entries) => {
@@ -113,26 +118,42 @@ pub fn ytdlp_list(tools: &Tools, url: &str) -> Result<Vec<RemoteItem>> {
                 }
             }
         }
-        None => items.extend(entry_to_item(&v)),
+        None => items.extend(entry_to_item(v).map(|i| RemoteItem { single: true, ..i })),
     }
-    Ok(items)
+    items
+}
+
+fn download_args(tools: &Tools, url: &str, dir: &Path) -> Vec<std::ffi::OsString> {
+    let mut a: Vec<std::ffi::OsString> = ["--no-warnings", "--no-progress", "--no-playlist"].map(Into::into).into();
+    match &tools.ffmpeg {
+        Some(f) => {
+            a.extend(["--ffmpeg-location".into(), f.into()]);
+            a.extend(["-f", "bv*[height<=1080]+ba/b", "--merge-output-format", "mkv", "--embed-subs", "--sub-langs", "zh.*,ja,en"].map(Into::into));
+        }
+        // Without ffmpeg, separate streams would stay two files: take one that already has picture and sound.
+        None => a.extend(["-f", "b[height<=1080]/b"].map(Into::into)),
+    }
+    a.extend(["--print", "after_move:filepath", "-o"].map(Into::into));
+    a.push(dir.join("%(title).150B [%(id)s].%(ext)s").into());
+    a.extend(["--", url].map(Into::into));
+    a
 }
 
 pub fn ytdlp_download(tools: &Tools, url: &str, dir: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
-    let template = dir.join("%(title).150B [%(id)s].%(ext)s");
-    let out = quiet_command(&tools.ytdlp)
-        .args(["--no-warnings", "--no-progress", "-f", "bv*[height<=1080]+ba/b", "--merge-output-format", "mkv", "--embed-subs", "--sub-langs", "zh.*,ja,en", "--print", "after_move:filepath", "-o"])
-        .arg(template)
-        .arg(url)
+    let out = tools
+        .ytdlp_command()
+        .args(download_args(tools, url, dir))
         .output()
         .map_err(|e| anyhow!("無法執行 yt-dlp：{e}"))?;
     if !out.status.success() {
-        bail!("下載失敗：{}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or(""));
+        let hint = if tools.ffmpeg.is_none() { "（找不到 ffmpeg，只能下載影音合一的格式）" } else { "" };
+        bail!("下載失敗：{}{hint}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or(""));
     }
-    let path = String::from_utf8_lossy(&out.stdout).lines().last().unwrap_or("").trim().to_string();
-    if path.is_empty() {
-        bail!("下載完成但找不到檔案路徑");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let path = stdout.lines().map(str::trim).rfind(|l| !l.is_empty()).ok_or_else(|| anyhow!("下載完成但找不到檔案路徑"))?;
+    if !Path::new(path).is_file() {
+        bail!("下載完成但找不到檔案：{path}");
     }
     Ok(PathBuf::from(path))
 }
@@ -151,5 +172,46 @@ mod tests {
         assert_eq!(i.url, "https://www.youtube.com/watch?v=abc");
         assert_eq!(i.episode, Some(3.0));
         assert_eq!(i.published, Some(1704067200));
+    }
+    #[test]
+    fn list_or_single_video() {
+        let e = serde_json::json!({"id":"abc","title":"Song"});
+        assert!(parse_list(&e)[0].single);
+        assert!(!parse_list(&serde_json::json!({ "entries": [e] }))[0].single, "a playlist with one video is a playlist");
+    }
+
+    #[test]
+    fn one_file_without_ffmpeg() {
+        let format = |ffmpeg: Option<PathBuf>| {
+            let a = download_args(&Tools { ytdlp: "yt-dlp".into(), ffmpeg }, "https://x/1", Path::new("d"));
+            let s: Vec<String> = a.iter().map(|x| x.to_string_lossy().into_owned()).collect();
+            (s[s.iter().position(|x| x == "-f").unwrap() + 1].clone(), s.contains(&"--ffmpeg-location".to_string()))
+        };
+        let (f, located) = format(None);
+        assert!(!f.contains('+') && !located, "{f}");
+        let (f, located) = format(Some("bin/ffmpeg".into()));
+        assert!(f.contains('+') && located, "{f}");
+    }
+
+    /// A stand-in for yt-dlp that prints `printed`.
+    fn fake_ytdlp(dir: &Path, printed: &str) -> Tools {
+        std::fs::write(dir.join("printed.txt"), printed).unwrap();
+        let exe = dir.join(if cfg!(windows) { "fake.cmd" } else { "fake.sh" });
+        std::fs::write(&exe, if cfg!(windows) { "@type \"%~dp0printed.txt\"\r\n" } else { "#!/bin/sh\ncat \"$(dirname \"$0\")/printed.txt\"\n" }).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        Tools { ytdlp: exe, ffmpeg: None }
+    }
+
+    #[test]
+    fn download_returns_only_a_file_that_exists() {
+        let dir = std::env::temp_dir().join(format!("acgnm-ytdlp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("葬送のフリーレン 第1話 [abc].mkv");
+        let tools = fake_ytdlp(&dir, &format!("{}\n", file.display()));
+        assert!(ytdlp_download(&tools, "https://x/1", &dir).is_err(), "never written");
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(ytdlp_download(&tools, "https://x/1", &dir).unwrap(), file);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

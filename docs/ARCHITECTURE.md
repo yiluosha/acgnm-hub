@@ -124,7 +124,7 @@ trait Provider {
 ```
 
 - **local**：本機檔案。
-- **youtube**：yt-dlp（`-J --flat-playlist` 讀清單，播放走 mpv 的 ytdl_hook，下載走 yt-dlp）。
+- **youtube**：yt-dlp（`-J --flat-playlist` 讀清單，播放走 mpv 的 ytdl_hook，下載走 yt-dlp，影像和聲音由內附的 ffmpeg 合併；沒有 ffmpeg 時改抓影音合一的格式）。
 - **url**：任何 yt-dlp / mpv 支援的網址（直接串流）。
 - **plugin**：「任意 online 片源」的接口。`plugins/<id>/plugin.json` 宣告一個可執行檔，App 以 stdin/stdout 一行一個 JSON-RPC 呼叫（`info` / `can_handle` / `resolve` / `list` / `search`）。任何語言都能寫，範例在 `plugins/example-python/`。
 - **bahamut（巴哈姆特動畫瘋）**：動畫瘋的影片要看廣告、串流有加密與裝置驗證，用第三方 player 抓流等於繞過它的保護與廣告機制，很可能違反其服務條款，所以**不做抓流**。做法：作品可以掛動畫瘋的網址，點播放就用內建的獨立視窗開官方頁面播放（廣告照看），集數與續播進度、評分、留言照樣在本 app 記錄。
