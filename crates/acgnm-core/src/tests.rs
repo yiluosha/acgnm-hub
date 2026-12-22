@@ -532,6 +532,28 @@ fn merging_guesses_no_episode() {
 }
 
 #[test]
+fn a_file_known_through_a_link_keeps_its_record() {
+    let t = tempfile::tempdir().unwrap();
+    let (real, link) = (t.path().join("real"), t.path().join("library"));
+    std::fs::create_dir(&real).unwrap();
+    std::fs::write(real.join("05.mkv"), b"x").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    // A junction: symlinks need special rights on Windows.
+    #[cfg(windows)]
+    assert!(crate::provider::quiet_command("cmd").arg("/c").arg("mklink").arg("/J").arg(&link).arg(&real).output().unwrap().status.success());
+    let s = store();
+    let uri = |p: &str| s.known_uri(p, crate::provider::normalize_input(p).unwrap()).unwrap();
+    let given = link.join("05.mkv").to_string_lossy().into_owned();
+    let resolved = crate::paths::canonical(&real.join("05.mkv")).to_string_lossy().into_owned();
+    assert_eq!(uri(&given), resolved, "not known yet");
+    s.get_or_create_media("local", &given, "").unwrap(); // as a scan stores it
+    assert_eq!(uri(&given), given);
+    assert_eq!(uri(&format!("\"{given}\"")), given);
+    assert_eq!(uri("https://x/05.mkv"), "https://x/05.mkv");
+}
+
+#[test]
 fn covers_a_backup_names_stay() {
     let t = tempfile::tempdir().unwrap();
     let (path, dir) = (t.path().join("library.db"), t.path().join("covers"));

@@ -188,6 +188,11 @@ fn file_path(input: &str) -> &str {
     p.strip_prefix('/').filter(|r| r.as_bytes().get(1) == Some(&b':')).unwrap_or(p)
 }
 
+/// What was typed without the quotes Explorer's "copy as path" adds, and as a path if it is a `file://` URL.
+pub(crate) fn typed_path(input: &str) -> &str {
+    file_path(input.trim().trim_matches('"').trim())
+}
+
 /// What was typed, pasted or picked, as it goes into the library: a file that exists, in its one spelling, or
 /// a URL. `www.youtube.com/watch?v=…` gets the https:// that browsers leave out.
 pub fn normalize_input(input: &str) -> Result<String> {

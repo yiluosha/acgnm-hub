@@ -1006,6 +1006,17 @@ impl Store {
         Ok(self.conn.query_row(&format!("SELECT {MEDIA_COLS} FROM media WHERE uri=?1"), [uri], row_media).optional()?)
     }
 
+    /// The address to use for what was typed or picked: `uri` (see `provider::normalize_input`), unless the
+    /// library already knows the file by the path as `given`. Scans keep the path through a junction or
+    /// symlink, which `uri` resolves, and the file would get a second record.
+    pub fn known_uri(&self, given: &str, uri: String) -> Result<String> {
+        let typed = std::path::absolute(crate::provider::typed_path(given)).map(|p| p.to_string_lossy().into_owned());
+        match typed {
+            Ok(p) if p != uri && self.media_by_uri(&p)?.is_some() => Ok(p),
+            _ => Ok(uri),
+        }
+    }
+
     /// Used when something is opened or added by hand or by a tracker, so it also takes back a removed file:
     /// the next scan files it again.
     pub fn get_or_create_media(&self, source: &str, uri: &str, title: &str) -> Result<Media> {

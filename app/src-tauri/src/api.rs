@@ -163,7 +163,11 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
                 let season = s.get_episode(ep)?.season_id;
                 s.get_work(s.get_season(season)?.work_id)?.kind
             };
-            let given = opt::<String>(a, "uri")?.map(|u| normalize_input(&u)).transpose()?;
+            let locate = |u: &str| -> Result<String> {
+                let uri = normalize_input(u)?;
+                st.store().known_uri(u, uri)
+            };
+            let given = opt::<String>(a, "uri")?.map(|u| locate(&u)).transpose()?;
             let reading = matches!(kind.as_str(), "comic" | "novel" | "illustration");
             if let Some(u) = given.as_deref().filter(|u| u.starts_with("http") && (reading || links::is_reading_site(u))) {
                 return links::add(&st.store(), &json!({ "url": u, "episodeId": ep }));
@@ -175,10 +179,10 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
                     _ => ("圖片", IMAGE_FILTER),
                 };
                 let path = match given {
-                    Some(u) => Some(PathBuf::from(u)),
-                    None => app.dialog().file().add_filter(name, ext).blocking_pick_file().and_then(|p| p.into_path().ok()),
+                    Some(u) => Some(u),
+                    None => app.dialog().file().add_filter(name, ext).blocking_pick_file().and_then(|p| p.into_path().ok()).map(|p| locate(&p.to_string_lossy())).transpose()?,
                 };
-                let Some(path) = path.map(|p| acgnm_core::paths::canonical(&p)) else { return ok() };
+                let Some(path) = path.map(PathBuf::from) else { return ok() };
                 let format = read::format_of(&path).filter(|_| path.exists()).ok_or_else(|| anyhow!("Reader 打不開這個檔案"))?;
                 // Looking into the file takes a moment: before the library is locked.
                 let lang = if kind == "novel" { read::scan::language(&path) } else { None };
@@ -193,7 +197,7 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
             let uri: String = match given {
                 Some(u) => u,
                 None => match app.dialog().file().add_filter("影片", VIDEO_FILTER).blocking_pick_file().and_then(|p| p.into_path().ok()) {
-                    Some(p) => acgnm_core::paths::canonical(&p).to_string_lossy().into_owned(),
+                    Some(p) => locate(&p.to_string_lossy())?,
                     None => return ok(),
                 },
             };
