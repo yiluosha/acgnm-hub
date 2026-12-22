@@ -212,6 +212,7 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
             let paths: Vec<String> = files.into_iter().filter_map(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned()).collect();
             player::open_files(app, paths)
         }
+        "player.openPaths" => player::open_files(app, arg(a, "paths")?),
         "player.cmd" => player::command(app, a["args"].clone()),
         "player.set" => {
             player::set(app, &arg::<String>(a, "name")?, a["value"].clone())?;

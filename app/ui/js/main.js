@@ -122,8 +122,8 @@ function wireRemoteChanges() {
 function wireDrops() {
   if (!inTauri) return;
   // Files dropped onto the window, or passed by a second launch (file association).
-  listen('tauri://drag-drop', (p) => { const paths = p?.paths || []; if (paths.length) player.openUri(paths[0]); });
-  listen('open-files', (files) => files?.length && player.openUri(files[0]));
+  listen('tauri://drag-drop', (p) => { player.openPaths(p?.paths || []); });
+  listen('open-files', (files) => player.openPaths(files || []));
 }
 
 async function start() {
@@ -146,8 +146,7 @@ async function start() {
   initTracker();
   await router.go('home');
   // Launched by double-clicking a video file (file association).
-  const files = app.info?.startupFiles || [];
-  if (files.length) player.openUri(files[0]);
+  player.openPaths(app.info?.startupFiles || []);
 }
 
 start();

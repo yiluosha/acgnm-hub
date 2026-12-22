@@ -38,6 +38,7 @@ export function isActive() { return S.visible; }
 export const playMedia = (mediaId, start) => open('player.play', { mediaId, start }, start);
 export const openUri = (uri) => open('player.open', { uri });
 export const openFiles = () => open('player.openFiles');
+export const openPaths = (paths) => paths.length && open('player.openPaths', { paths });
 
 async function open(method, args, start) {
   const askedAt = performance.now();
