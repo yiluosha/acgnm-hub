@@ -93,6 +93,7 @@ export async function close() {
   document.body.classList.remove('playing');
   el.root.hidden = true;
   closePop();
+  el.root.querySelector('.pl-quick-comment')?.remove();
   call('window.setTitle', { title: 'ACGNM Hub' }).catch(() => {});
   bus.emit('player-closed', S.ctx);
   router.refresh();
@@ -620,15 +621,16 @@ function renderSide() {
   }
 }
 
-async function quickComment() {
+function quickComment() {
+  const c = S.ctx; // the comment belongs to this video, even if another one starts before it is sent
   const t = curTime();
   const ta = h('textarea.textarea', { value: `@${fmtClock(t)} `, rows: 3 });
   const close = () => wrap.remove();
   const submit = async () => {
     try {
-      await call('comments.add', { type: S.ctx.targetType, id: S.ctx.targetId, body: ta.value });
-      S.ctx.marks = await call('timeline.marks', { mediaId: S.ctx.media.id });
-      renderSeekDecor();
+      await call('comments.add', { type: c.targetType, id: c.targetId, body: ta.value });
+      const marks = await call('timeline.marks', { mediaId: c.media.id });
+      if (S.ctx.media.id === c.media.id) { S.ctx.marks = marks; renderSeekDecor(); }
       S.reloadComments?.();
       osd('已留言');
       close();
@@ -640,7 +642,7 @@ async function quickComment() {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); }
   };
   const wrap = h('div.pl-quick-comment', { onclick: (e) => e.stopPropagation() },
-    h('div.muted', { style: { fontSize: '12px', marginBottom: '8px' } }, `在 ${fmtClock(t)} 留言 · 可改成 @${fmtClock(t)}-${fmtClock(t + 30)} 標記一段 · Enter 送出、Shift+Enter 換行`),
+    h('div.muted', { style: { fontSize: '12px', marginBottom: '8px' } }, `在 ${c.displaySubtitle || c.displayTitle} 的 ${fmtClock(t)} 留言 · 可改成 @${fmtClock(t)}-${fmtClock(t + 30)} 標記一段 · Enter 送出、Shift+Enter 換行`),
     ta, h('div.row', { style: { justifyContent: 'flex-end', marginTop: '8px' } }, h('button.btn.sm.ghost', { onclick: close }, '取消'), h('button.btn.sm.primary', { onclick: submit }, '留言')));
   el.root.querySelector('.pl-quick-comment')?.remove();
   el.root.append(wrap);
