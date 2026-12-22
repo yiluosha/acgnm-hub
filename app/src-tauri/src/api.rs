@@ -8,7 +8,7 @@ use acgnm_core::model::WorkPatch;
 use acgnm_core::provider::normalize_input;
 use acgnm_core::read::{self, links, scan::ReadFolder};
 use acgnm_core::scan::scan_with;
-use acgnm_core::tracker::Subscription;
+use acgnm_core::tracker::{source_url, Subscription};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -261,8 +261,9 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
             v(st.providers().infos())
         }
         "online.list" => {
-            let url: String = arg(a, "url")?;
-            let p = match opt::<String>(a, "provider")? {
+            let provider = opt::<String>(a, "provider")?;
+            let url = source_url(provider.as_deref().unwrap_or(""), &arg::<String>(a, "url")?)?;
+            let p = match provider {
                 Some(id) => st.providers().get(&id)?,
                 None => st.providers().for_url(&url)?,
             };
@@ -274,7 +275,7 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
         }
         "online.import" => {
             // Import a playlist / series URL as a work with streamed episodes.
-            let url: String = arg(a, "url")?;
+            let url = source_url("", &arg::<String>(a, "url")?)?;
             if links::is_reading_site(&url) {
                 return links::add(&st.store(), &json!({ "url": url, "title": a["title"], "kind": a["kind"] }));
             }
@@ -302,9 +303,10 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
             v(tracker_task::check_one(app, &sub, &mut lines))
         }
         "tracker.preview" => {
-            let url: String = arg(a, "url")?;
+            let provider = opt::<String>(a, "provider")?;
+            let url = source_url(provider.as_deref().unwrap_or(""), &arg::<String>(a, "url")?)?;
             let providers = st.providers();
-            let p = match opt::<String>(a, "provider")? {
+            let p = match provider {
                 Some(id) if !id.is_empty() => providers.get(&id)?,
                 _ => providers.for_url(&url)?,
             };
