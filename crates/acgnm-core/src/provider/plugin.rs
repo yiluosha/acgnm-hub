@@ -1,0 +1,137 @@
+//! External provider plugins — the "接任意 online 片源" interface.
+//!
+//! A plugin is a folder with `plugin.json`:
+//! ```json
+//! { "id": "mysite", "name": "My Site", "command": ["python", "main.py"],
+//!   "handles": ["^https?://(www\\.)?mysite\\.tv/"], "capabilities": ["resolve", "list", "search", "download"] }
+//! ```
+//! For each call the app runs `command` in the plugin folder, writes one JSON request line to stdin
+//! (`{"method":"resolve","params":{"url":"..."}}`) and reads one JSON line from stdout:
+//! `{"result": ...}` or `{"error": "message"}`. See `plugins/example-python`.
+
+use super::*;
+use regex::Regex;
+use serde_json::{json, Value};
+use std::io::Write;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginManifest {
+    pub id: String,
+    pub name: String,
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub handles: Vec<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub note: String,
+}
+
+pub struct PluginProvider {
+    pub manifest: PluginManifest,
+    pub dir: PathBuf,
+    patterns: Vec<Regex>,
+}
+
+pub fn load_plugins(root: &Path) -> Vec<PluginProvider> {
+    let mut out = vec![];
+    let Ok(rd) = std::fs::read_dir(root) else { return out };
+    for e in rd.flatten() {
+        let mf = e.path().join("plugin.json");
+        let Ok(text) = std::fs::read_to_string(&mf) else { continue };
+        match serde_json::from_str::<PluginManifest>(&text) {
+            Ok(m) if !m.command.is_empty() => {
+                let patterns = m.handles.iter().filter_map(|p| Regex::new(p).ok()).collect();
+                out.push(PluginProvider { manifest: m, dir: e.path(), patterns });
+            }
+            Ok(_) => log::warn!("plugin {} has no command", mf.display()),
+            Err(err) => log::warn!("bad plugin manifest {}: {err}", mf.display()),
+        }
+    }
+    out
+}
+
+impl PluginProvider {
+    fn has(&self, cap: &str) -> bool {
+        self.manifest.capabilities.iter().any(|c| c == cap)
+    }
+
+    pub fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let mut cmd = quiet_command(&self.manifest.command[0]);
+        cmd.args(&self.manifest.command[1..])
+            .current_dir(&self.dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| anyhow!("無法啟動 plugin {}：{e}", self.manifest.id))?;
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            writeln!(stdin, "{}", json!({ "method": method, "params": params }))?;
+        }
+        let out = child.wait_with_output()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let line = stdout.lines().rev().find(|l| l.trim_start().starts_with('{')).ok_or_else(|| {
+            anyhow!("plugin {} 沒有回應：{}", self.manifest.id, String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or(""))
+        })?;
+        let v: Value = serde_json::from_str(line)?;
+        if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
+            bail!("plugin {}：{}", self.manifest.id, e.as_str().map(String::from).unwrap_or_else(|| e.to_string()));
+        }
+        Ok(v.get("result").cloned().unwrap_or(Value::Null))
+    }
+}
+
+impl Provider for PluginProvider {
+    fn info(&self) -> ProviderInfo {
+        ProviderInfo {
+            id: format!("plugin:{}", self.manifest.id),
+            name: self.manifest.name.clone(),
+            can_list: self.has("list"),
+            can_search: self.has("search"),
+            can_download: self.has("download"),
+            note: self.manifest.note.clone(),
+        }
+    }
+    fn can_handle(&self, url: &str) -> bool {
+        self.patterns.iter().any(|p| p.is_match(url))
+    }
+    fn resolve(&self, url: &str) -> Result<Playable> {
+        Ok(serde_json::from_value(self.call("resolve", json!({ "url": url }))?)?)
+    }
+    fn list(&self, url: &str) -> Result<Vec<RemoteItem>> {
+        Ok(serde_json::from_value(self.call("list", json!({ "url": url }))?)?)
+    }
+    fn search(&self, query: &str) -> Result<Vec<RemoteItem>> {
+        Ok(serde_json::from_value(self.call("search", json!({ "query": query }))?)?)
+    }
+    fn download(&self, item: &RemoteItem, dir: &Path) -> Result<PathBuf> {
+        let v = self.call("download", json!({ "item": item, "dir": dir }))?;
+        Ok(PathBuf::from(v.as_str().ok_or_else(|| anyhow!("plugin 沒有回傳檔案路徑"))?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_plugin_roundtrip() {
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        if !quiet_command(python).arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
+            return; // no working Python here
+        }
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+        let mut plugins = load_plugins(&dir);
+        let p = plugins.iter_mut().find(|p| p.manifest.id == "example").expect("example plugin");
+        p.manifest.command[0] = python.into();
+        assert!(p.can_handle("https://example.org/show"));
+        assert!(!p.can_handle("https://other.site/"));
+        let items = p.list("https://example.org/show").unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[1].episode, Some(2.0));
+        let r = p.resolve("https://example.org/watch/1").unwrap();
+        assert_eq!(r.headers[0].0, "Referer");
+        assert!(p.download(&items[0], Path::new("/tmp")).is_err());
+    }
+}

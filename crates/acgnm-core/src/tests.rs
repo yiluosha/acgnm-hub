@@ -1,0 +1,181 @@
+use crate::db;
+use crate::library::*;
+use crate::model::*;
+
+fn store() -> Store {
+    Store::new(db::open_memory().unwrap())
+}
+
+#[test]
+fn ratings_one_decimal() {
+    let s = store();
+    let w = s.create_work("anime", "A").unwrap();
+    assert_eq!(s.set_rating("work", w.id, Some(8.75)).unwrap(), Some(8.8));
+    assert_eq!(s.set_rating("work", w.id, Some(0.0)).unwrap(), Some(0.0));
+    assert!(s.set_rating("work", w.id, Some(10.1)).is_err());
+    assert_eq!(s.set_rating("work", w.id, None).unwrap(), None);
+}
+
+#[test]
+fn relations_inverse_and_same_creator() {
+    let s = store();
+    let a = s.create_work("anime", "S1").unwrap();
+    let b = s.create_work("anime", "S2").unwrap();
+    let m = s.create_work("comic", "Manga").unwrap();
+    s.set_relation(a.id, b.id, "sequel").unwrap();
+    s.set_relation(a.id, m.id, "source").unwrap();
+    let rb = s.related_works(b.id).unwrap();
+    assert_eq!(rb[0].relation, "prequel");
+    let rm = s.related_works(m.id).unwrap();
+    assert_eq!(rm[0].relation, "adaptation");
+    s.add_work_creator(a.id, "山田鐘人", "original").unwrap();
+    s.add_work_creator(m.id, "山田鐘人", "original").unwrap();
+    let d = s.work_detail(a.id).unwrap();
+    assert_eq!(d.same_creator.len(), 1);
+    assert_eq!(d.same_creator[0].works[0].title, "Manga");
+}
+
+#[test]
+fn tags_lifecycle() {
+    let s = store();
+    let w = s.create_work("anime", "A").unwrap();
+    s.add_work_tag(w.id, "#奇幻").unwrap();
+    s.add_work_tag(w.id, "冒險").unwrap();
+    let tags = s.list_tags().unwrap();
+    assert_eq!(tags.len(), 2);
+    let fantasy = tags.iter().find(|t| t.name == "奇幻").unwrap().id;
+    let adv = tags.iter().find(|t| t.name == "冒險").unwrap().id;
+    // rename onto existing merges
+    s.update_tag(fantasy, Some("冒險"), None, None).unwrap();
+    assert_eq!(s.list_tags().unwrap().len(), 1);
+    assert_eq!(s.work_tags(w.id).unwrap()[0].id, adv);
+    let f = WorkFilter { tag_ids: vec![adv], ..Default::default() };
+    assert_eq!(s.list_works(&f).unwrap().len(), 1);
+    s.delete_tag(adv).unwrap();
+    assert!(s.work_tags(w.id).unwrap().is_empty());
+}
+
+#[test]
+fn progress_resume_and_next() {
+    let s = store();
+    let w = s.create_work("anime", "A").unwrap();
+    let se = s.add_season(w.id, Some(1), "", "tv").unwrap();
+    let e1 = s.add_episode(se.id, Some(1.0), "", "main").unwrap();
+    let e2 = s.add_episode(se.id, Some(2.0), "", "main").unwrap();
+    let m1 = s.get_or_create_media("local", "/x/1.mkv", "1").unwrap();
+    let m2 = s.get_or_create_media("local", "/x/2.mkv", "2").unwrap();
+    s.attach_media(m1.id, Some(e1.id)).unwrap();
+    s.attach_media(m2.id, Some(e2.id)).unwrap();
+    s.save_progress(m1.id, 600.0, Some(1440.0)).unwrap();
+    let ctx = s.play_context(m1.id).unwrap();
+    assert_eq!(ctx.resume_at, 600.0);
+    assert_eq!(ctx.next_media_id, Some(m2.id));
+    assert_eq!(ctx.display_subtitle, "第 1 集");
+    assert_eq!(s.next_up(w.id).unwrap(), Some(m1.id));
+    let p = s.save_progress(m1.id, 1400.0, Some(1440.0)).unwrap();
+    assert!(p.finished);
+    assert_eq!(s.play_context(m1.id).unwrap().resume_at, 0.0);
+    assert_eq!(s.next_up(w.id).unwrap(), Some(m2.id));
+    let cw = s.continue_watching(10).unwrap();
+    assert_eq!(cw[0].media_id, m2.id);
+    assert_eq!(s.summaries(&[w.id]).unwrap()[0].watched_count, 1);
+}
+
+#[test]
+fn comments_with_anchors() {
+    let s = store();
+    let w = s.create_work("anime", "A").unwrap();
+    let se = s.add_season(w.id, Some(2), "", "tv").unwrap();
+    let e = s.add_episode(se.id, Some(5.0), "", "main").unwrap();
+    let m = s.get_or_create_media("local", "/x/5.mkv", "5").unwrap();
+    s.attach_media(m.id, Some(e.id)).unwrap();
+    let c = s.add_comment("episode", e.id, "這段作畫爆炸 @12:30-13:05", None).unwrap();
+    assert_eq!(c.anchors.len(), 1);
+    assert_eq!(c.target_label, "第 2 季 · 第 5 集");
+    s.add_comment("work", w.id, "整部 9.5", None).unwrap();
+    s.add_comment("season", se.id, "第二季節奏更好", None).unwrap();
+    assert_eq!(s.list_comments("work", w.id, true).unwrap().len(), 3);
+    assert_eq!(s.list_comments("work", w.id, false).unwrap().len(), 1);
+    let marks = s.timeline_marks(m.id).unwrap();
+    assert_eq!(marks[0].start_ms, 750_000);
+    s.update_comment(c.id, "改一下 @1:00").unwrap();
+    assert_eq!(s.timeline_marks(m.id).unwrap()[0].start_ms, 60_000);
+}
+
+#[test]
+fn merge_works() {
+    let s = store();
+    let a = s.create_work("anime", "Frieren").unwrap();
+    let b = s.create_work("anime", "葬送的芙莉蓮").unwrap();
+    s.add_season(b.id, Some(1), "", "tv").unwrap();
+    s.add_work_tag(b.id, "奇幻").unwrap();
+    s.merge_works(a.id, b.id).unwrap();
+    assert_eq!(s.find_work_by_title("葬送的芙莉蓮").unwrap(), Some(a.id));
+    assert_eq!(s.work_detail(a.id).unwrap().seasons.len(), 1);
+    assert_eq!(s.work_tags(a.id).unwrap().len(), 1);
+}
+
+#[test]
+fn finish_rules_are_adjustable() {
+    use crate::library::Rules;
+    let def = Rules::default();
+    assert!(def.is_finished(1325.0, Some(1440.0))); // 92 %
+    assert!(!def.is_finished(1300.0, Some(1440.0)));
+    assert!(def.is_finished(7100.0, Some(7200.0)), "100 s left of a movie: under 90 s rule? no, but 98.6 % yes");
+    assert!(!def.is_finished(500.0, Some(600.0)), "90 s rule never applies before 80 %");
+    assert!(def.is_finished(515.0, Some(600.0)), "85 s left, 86 % in");
+    let strict = Rules { finish_percent: 98.0, finish_tail_secs: 0.0, ..Default::default() };
+    assert!(!strict.is_finished(1400.0, Some(1440.0)), "the tail rule is off, so 97 % isn't enough");
+    assert!(strict.is_finished(1412.0, Some(1440.0)));
+}
+
+#[test]
+fn auto_watch_status() {
+    let s = store();
+    let w = s.create_work("anime", "A").unwrap();
+    let se = s.add_season(w.id, Some(1), "", "tv").unwrap();
+    let sp = s.add_season(w.id, Some(0), "", "special").unwrap();
+    let e1 = s.add_episode(se.id, Some(1.0), "", "main").unwrap();
+    let e2 = s.add_episode(se.id, Some(2.0), "", "main").unwrap();
+    let op = s.add_episode(sp.id, None, "", "op").unwrap();
+    let ova = s.add_episode(sp.id, Some(1.0), "", "ova").unwrap();
+    let media = |e: i64, n: &str| {
+        let m = s.get_or_create_media("local", n, n).unwrap();
+        s.attach_media(m.id, Some(e)).unwrap();
+        m.id
+    };
+    let (m1, m2, mop, _mova) = (media(e1.id, "/a/1"), media(e2.id, "/a/2"), media(op.id, "/a/op"), media(ova.id, "/a/ova"));
+    let status = || s.get_work(w.id).unwrap().watch_status;
+    s.conn.execute("UPDATE works SET watch_status='inbox' WHERE id=?1", [w.id]).unwrap();
+
+    s.save_progress(mop, 80.0, Some(90.0)).unwrap();
+    assert_eq!(status(), "inbox", "watching the OP alone doesn't count");
+    s.save_progress(m1, 30.0, Some(1440.0)).unwrap();
+    assert_eq!(status(), "watching");
+    s.save_progress(m1, 1430.0, Some(1440.0)).unwrap();
+    s.save_progress(m2, 1430.0, Some(1440.0)).unwrap();
+    assert_eq!(status(), "completed", "the OVA isn't needed");
+
+    // A new episode arrives → back to watching.
+    let e3 = s.add_episode(se.id, Some(3.0), "", "main").unwrap();
+    s.conn.execute("UPDATE episodes SET is_new=1 WHERE id=?1", [e3.id]).unwrap();
+    let m3 = media(e3.id, "/a/3");
+    s.refresh_auto_status(w.id).unwrap();
+    assert_eq!(status(), "watching");
+
+    // Still tracked for new episodes → stays watching even when everything is watched.
+    s.conn.execute("INSERT INTO subscriptions (work_id, provider, url, created_at) VALUES (?1, 'feed', 'x', 0)", [w.id]).unwrap();
+    s.save_progress(m3, 1430.0, Some(1440.0)).unwrap();
+    assert_eq!(status(), "watching");
+
+    // On hold / dropped are left alone; the switch turns it all off.
+    s.conn.execute("UPDATE works SET watch_status='dropped' WHERE id=?1", [w.id]).unwrap();
+    s.conn.execute("DELETE FROM subscriptions", []).unwrap();
+    s.set_watched("work", w.id, true).unwrap();
+    assert_eq!(status(), "dropped");
+    let mut s = s;
+    s.rules.auto_status = false;
+    s.conn.execute("UPDATE works SET watch_status='plan' WHERE id=?1", [w.id]).unwrap();
+    s.save_progress(m1, 10.0, Some(1440.0)).unwrap();
+    assert_eq!(s.get_work(w.id).unwrap().watch_status, "plan");
+}

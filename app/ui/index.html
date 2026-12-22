@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-Hant" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ACGNM Hub</title>
+  <link rel="stylesheet" href="styles/base.css" />
+  <link rel="stylesheet" href="styles/components.css" />
+  <link rel="stylesheet" href="styles/pages.css" />
+  <link rel="stylesheet" href="styles/player.css" />
+  <link rel="stylesheet" href="styles/reader.css" />
+</head>
+<body>
+  <div id="app">
+    <header id="titlebar" data-tauri-drag-region>
+      <div class="tb-left" data-tauri-drag-region>
+        <button class="icon-btn" id="nav-back" title="上一頁 (Alt+←)"></button>
+        <div class="brand" data-tauri-drag-region><span class="brand-dot"></span>ACGNM Hub</div>
+      </div>
+      <button id="search-trigger" class="search-trigger" title="搜尋與指令 (Ctrl+K)">
+        <span class="st-icon"></span><span class="st-text">搜尋作品、創作者、tag 或指令</span><kbd>Ctrl K</kbd>
+      </button>
+      <div class="tb-right" data-tauri-drag-region>
+        <button class="win-btn" id="win-min" title="最小化"></button>
+        <button class="win-btn" id="win-max" title="最大化"></button>
+        <button class="win-btn close" id="win-close" title="關閉"></button>
+      </div>
+    </header>
+    <div id="shell">
+      <nav id="sidebar"></nav>
+      <main id="view" tabindex="-1"></main>
+    </div>
+    <section id="player" aria-label="播放器" hidden></section>
+    <section id="reader" aria-label="閱讀器" hidden></section>
+  </div>
+  <div id="overlay-root"></div>
+  <div id="toast-root"></div>
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,8 @@
+/target/
+/dist/
+/dist-bin/*
+!/dist-bin/README.txt
+/app/src-tauri/gen/
+/*-src.zip
+/test-data/
+/.scratch/

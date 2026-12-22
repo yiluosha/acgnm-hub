@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-Hant" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0c10" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <title>ACGNM Hub</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="stylesheet" href="/styles/base.css" />
+  <link rel="stylesheet" href="/styles/components.css" />
+  <link rel="stylesheet" href="/styles/pages.css" />
+  <link rel="stylesheet" href="/styles/player.css" />
+  <link rel="stylesheet" href="/styles/reader.css" />
+  <link rel="stylesheet" href="/styles/touch.css" />
+</head>
+<body class="touch">
+  <div id="app">
+    <header id="titlebar">
+      <button class="icon-btn" id="nav-back" title="上一頁"></button>
+      <button id="search-trigger" class="search-trigger"><span class="st-icon"></span><span class="st-text">搜尋作品、創作者、tag</span></button>
+      <span id="net-state" class="hidden" role="status">連不到筆電，重新連線中…</span>
+    </header>
+    <div id="shell">
+      <nav id="sidebar"></nav>
+      <main id="view" tabindex="-1"></main>
+    </div>
+    <section id="player" aria-label="播放器" hidden></section>
+    <section id="reader" aria-label="閱讀器" hidden></section>
+  </div>
+  <div id="overlay-root"></div>
+  <div id="toast-root"></div>
+  <script type="module" src="/js/main.js"></script>
+</body>
+</html>

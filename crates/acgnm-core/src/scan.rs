@@ -1,0 +1,405 @@
+//! Library folder scanner: walks folders, parses filenames and files new videos into works/seasons/episodes.
+
+use crate::library::{episode_label, Store};
+use crate::parse::{is_video_ext, parse_filename, parse_folder_title};
+use anyhow::Result;
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewEpisode {
+    pub work_id: i64,
+    pub work_title: String,
+    pub label: String,
+    pub media_id: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanReport {
+    pub scanned: usize,
+    pub added: usize,
+    pub new_works: Vec<i64>,
+    pub new_episodes: Vec<NewEpisode>,
+    pub missing: usize,
+    /// Files that were missing before and are back.
+    pub restored: usize,
+    pub cleaned: usize,
+    pub millis: u128,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScanOptions {
+    /// Flag created episodes as new (auto-update), not on first import.
+    pub mark_new: bool,
+    /// Watch status for works the scan creates (e.g. "inbox" / 待整理).
+    pub new_work_status: String,
+    /// Forget missing files of untouched episodes right away (see `Store::clean_missing`).
+    pub clean_missing: bool,
+}
+
+impl ScanReport {
+    /// Add the result of another scan.
+    pub fn merge(&mut self, o: ScanReport) {
+        self.scanned += o.scanned;
+        self.added += o.added;
+        self.new_works.extend(o.new_works);
+        self.new_episodes.extend(o.new_episodes);
+        self.missing += o.missing;
+        self.restored += o.restored;
+        self.cleaned += o.cleaned;
+        self.millis += o.millis;
+        self.errors.extend(o.errors);
+    }
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        ScanOptions { mark_new: false, new_work_status: "inbox".into(), clean_missing: false }
+    }
+}
+
+fn is_hidden(name: &str) -> bool {
+    name.starts_with('.') || name.eq_ignore_ascii_case("$RECYCLE.BIN") || name.eq_ignore_ascii_case("System Volume Information")
+}
+
+/// Hidden or system entries by name, and on Windows also by the file's hidden/system attribute.
+pub(crate) fn skip_entry(e: &walkdir::DirEntry) -> bool {
+    if is_hidden(&e.file_name().to_string_lossy()) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
+        if e.metadata().map(|m| m.file_attributes() & HIDDEN_OR_SYSTEM != 0).unwrap_or(false) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Scan `roots`. `mark_new` flags created episodes as new (used by the auto-update tracker, not by first import).
+pub fn scan_folders(store: &Store, roots: &[PathBuf], mark_new: bool) -> Result<ScanReport> {
+    scan_with(store, roots, &ScanOptions { mark_new, ..Default::default() })
+}
+
+/// What the library already knows about a local file.
+struct Known {
+    id: i64,
+    missing: bool,
+    filed: bool,
+}
+
+/// Scan `roots`. Every folder is listed (listing is cheap), but a file the library already knows is
+/// recognised from one in-memory lookup and never parsed or queried again, so a rescan costs about as
+/// much as a directory listing. New files are found by "not known yet", never by folder timestamps,
+/// which Windows/NTFS may update late and network drives may not update at all.
+pub fn scan_with(store: &Store, roots: &[PathBuf], opt: &ScanOptions) -> Result<ScanReport> {
+    let started = std::time::Instant::now();
+    let mut rep = ScanReport::default();
+    let mut seen: HashSet<String> = HashSet::new();
+    let known: HashMap<String, Known> = {
+        let mut st = store.conn.prepare("SELECT id, uri, missing, episode_id IS NOT NULL FROM media WHERE source='local' AND format=''")?;
+        let rows = st.query_map([], |r| {
+            Ok((r.get::<_, String>(1)?, Known { id: r.get(0)?, missing: r.get::<_, i64>(2)? != 0, filed: r.get::<_, i64>(3)? != 0 }))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let tx = store.conn.unchecked_transaction()?;
+    for root in roots {
+        if !root.is_dir() {
+            rep.errors.push(format!("資料夾不存在或無法讀取：{}", root.display()));
+            continue;
+        }
+        // Files before sub-folders, then by name, so a folder's own releases name the work.
+        let walker = walkdir::WalkDir::new(root)
+            .follow_links(true)
+            .sort_by(|a, b| a.file_type().is_dir().cmp(&b.file_type().is_dir()).then_with(|| a.file_name().cmp(b.file_name())))
+            .into_iter()
+            .filter_entry(|e| e.depth() == 0 || !skip_entry(e));
+        for entry in walker {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    rep.errors.push(e.to_string());
+                    continue;
+                }
+            };
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let ext = path.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+            if !is_video_ext(&ext) {
+                continue;
+            }
+            rep.scanned += 1;
+            let uri = path.to_string_lossy().to_string();
+            if let Some(k) = known.get(&uri) {
+                if k.missing {
+                    store.conn.execute("UPDATE media SET missing=0 WHERE id=?1", [k.id])?;
+                    rep.restored += 1;
+                }
+                if k.filed {
+                    seen.insert(uri);
+                    continue;
+                }
+                // Known file that was played ad-hoc before: file it now, progress is kept.
+            }
+            seen.insert(uri);
+            match file_one(store, root, path, opt) {
+                Ok(Some((created_work, ne))) => {
+                    rep.added += 1;
+                    if let Some(w) = created_work {
+                        if !rep.new_works.contains(&w) {
+                            rep.new_works.push(w);
+                        }
+                    }
+                    if let Some(ne) = ne {
+                        rep.new_episodes.push(ne);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => rep.errors.push(format!("{}: {e}", path.display())),
+            }
+        }
+    }
+    // Known files under the roots that the walk didn't meet. `exists()` double-checks, so a folder that
+    // couldn't be listed this time (permissions, drive asleep) doesn't mark its files missing.
+    for (uri, k) in &known {
+        if k.missing || seen.contains(uri) {
+            continue;
+        }
+        let p = Path::new(uri);
+        if roots.iter().any(|r| p.starts_with(r)) && !p.exists() {
+            store.conn.execute("UPDATE media SET missing=1 WHERE id=?1", [k.id])?;
+            rep.missing += 1;
+        }
+    }
+    // A completed work that just got a new episode goes back to "watching".
+    let mut touched: Vec<i64> = rep.new_episodes.iter().map(|n| n.work_id).collect();
+    touched.dedup();
+    for w in touched {
+        store.refresh_auto_status(w)?;
+    }
+    tx.commit()?;
+    if opt.clean_missing && rep.missing > 0 {
+        rep.cleaned = store.clean_missing(None)?.1;
+    }
+    rep.millis = started.elapsed().as_millis();
+    Ok(rep)
+}
+
+type Filed = (Option<i64>, Option<NewEpisode>);
+
+fn file_one(store: &Store, root: &Path, path: &Path, opt: &ScanOptions) -> Result<Option<Filed>> {
+    let mark_new = opt.mark_new;
+    let file_name = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+    // Parent folder names between root and file, nearest first.
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let dirs: Vec<String> = rel
+        .parent()
+        .map(|p| p.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect())
+        .unwrap_or_default();
+    let hint: Vec<&str> = dirs.iter().rev().map(|s| s.as_str()).collect();
+    let parsed = parse_filename(&file_name, &hint);
+    let top_folder_title = dirs.first().map(|d| parse_folder_title(d)).filter(|t| !t.is_empty());
+
+    let mut candidates: Vec<String> = vec![];
+    if !parsed.title.is_empty() {
+        candidates.push(parsed.title.clone());
+    }
+    candidates.extend(parsed.alt_titles.iter().cloned());
+    // A folder name only identifies the work when it plausibly names the same thing as the file
+    // ("Frieren/" holding "Sousou no Frieren - 01"), never for generic folders like "Movies" or "Downloads".
+    if let Some(t) = &top_folder_title {
+        let fk = crate::parse::title_key(t);
+        let related = candidates.is_empty()
+            || candidates.iter().any(|c| {
+                let ck = crate::parse::title_key(c);
+                fk.chars().count() >= 2 && (ck.contains(&fk) || fk.contains(&ck))
+            });
+        if related {
+            candidates.push(t.clone());
+        }
+    }
+    let mut work_id = None;
+    for c in &candidates {
+        if let Some(w) = store.find_work_by_title(c)? {
+            work_id = Some(w);
+            break;
+        }
+    }
+    let mut created = None;
+    let work_id = match work_id {
+        Some(w) => w,
+        None => {
+            let title = if parsed.title.is_empty() {
+                top_folder_title.clone().unwrap_or_else(|| crate::library::file_name(&file_name))
+            } else {
+                parsed.title.clone()
+            };
+            let kind = if parsed.episode_kind == "movie" { "movie" } else { "anime" };
+            let w = store.create_work(kind, &title)?;
+            if parsed.year.is_some() {
+                store.conn.execute("UPDATE works SET year=?2 WHERE id=?1", params![w.id, parsed.year])?;
+            }
+            if !parsed.alt_titles.is_empty() {
+                store.conn.execute("UPDATE works SET title_alt=?2 WHERE id=?1", params![w.id, parsed.alt_titles.join("\n")])?;
+            }
+            if crate::model::WATCH_STATUSES.contains(&opt.new_work_status.as_str()) {
+                store.conn.execute("UPDATE works SET watch_status=?2 WHERE id=?1", params![w.id, opt.new_work_status])?;
+            }
+            created = Some(w.id);
+            w.id
+        }
+    };
+    for c in &candidates {
+        store.add_work_key(work_id, c)?;
+    }
+    // If a "movie" work later receives numbered episodes, it's a series.
+    if parsed.episode.is_some() && parsed.episode_kind == "main" {
+        store.conn.execute("UPDATE works SET kind='anime' WHERE id=?1 AND kind='movie'", [work_id])?;
+    }
+
+    let (season_no, season_kind) = match parsed.episode_kind.as_str() {
+        "sp" | "ova" | "op" | "ed" | "pv" => (0, "special"),
+        "movie" => (parsed.season.unwrap_or(1) as i64, "movie"),
+        _ => (parsed.season.unwrap_or(1) as i64, "tv"),
+    };
+    let season = store.find_or_create_season(work_id, season_no, season_kind)?;
+    let ep_kind = parsed.episode_kind.as_str();
+    let episode_id = match store.find_episode(season.id, parsed.episode, ep_kind)? {
+        Some(e) => e,
+        None => {
+            let e = store.add_episode(season.id, parsed.episode, "", ep_kind)?;
+            if mark_new {
+                store.conn.execute("UPDATE episodes SET is_new=1 WHERE id=?1", [e.id])?;
+            }
+            e.id
+        }
+    };
+    let uri = path.to_string_lossy().to_string();
+    let title = crate::library::file_name(&file_name);
+    let media = store.get_or_create_media("local", &uri, &title)?;
+    let meta = std::fs::metadata(path).ok();
+    let size = meta.as_ref().map(|m| m.len() as i64);
+    let mtime = meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
+    store.conn.execute("UPDATE media SET size=?2, mtime=?3 WHERE id=?1", params![media.id, size, mtime])?;
+    store.attach_media(media.id, Some(episode_id))?;
+    let ne = if mark_new {
+        let ep = store.get_episode(episode_id)?;
+        Some(NewEpisode {
+            work_id,
+            work_title: store.get_work(work_id)?.title,
+            label: episode_label(Some(&season), &ep),
+            media_id: media.id,
+        })
+    } else {
+        None
+    };
+    Ok(Some((created, ne)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db;
+
+    fn touch(p: &Path) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"x").unwrap();
+    }
+
+    #[test]
+    fn scan_groups_works_and_seasons() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        touch(&r.join("Frieren/[SubsPlease] Sousou no Frieren - 01 (1080p).mkv"));
+        touch(&r.join("Frieren/[SubsPlease] Sousou no Frieren - 02 (1080p).mkv"));
+        touch(&r.join("Frieren/Season 2/05.mkv"));
+        touch(&r.join("Frieren/[SubsPlease] Sousou no Frieren - NCOP (1080p).mkv"));
+        touch(&r.join("Movies/[Group] Kimi no Na wa (2016) [BD 1080p].mkv"));
+        touch(&r.join("Movies/葬送的芙莉蓮 第二季 第03話.mp4"));
+        touch(&r.join("notes.txt"));
+        let store = Store::new(db::open_memory().unwrap());
+        let rep = scan_folders(&store, &[r.to_path_buf()], false).unwrap();
+        assert_eq!(rep.scanned, 6);
+        assert_eq!(rep.added, 6);
+        let works = store.list_works(&Default::default()).unwrap();
+        assert_eq!(works.len(), 3, "{works:?}");
+        let fr = works.iter().find(|w| w.title == "Sousou no Frieren").unwrap();
+        let d = store.work_detail(fr.id).unwrap();
+        let nums: Vec<i64> = d.seasons.iter().map(|s| s.season.number).collect();
+        assert_eq!(nums, vec![1, 2, 0]);
+        assert_eq!(d.seasons[0].episodes.len(), 2);
+        let movie = works.iter().find(|w| w.title == "Kimi no Na wa").unwrap();
+        assert_eq!(movie.kind, "movie");
+        assert_eq!(movie.year, Some(2016));
+
+        // Rescan: nothing new. New file → flagged new.
+        let rep = scan_folders(&store, &[r.to_path_buf()], true).unwrap();
+        assert_eq!(rep.added, 0);
+        touch(&r.join("Frieren/[SubsPlease] Sousou no Frieren - 03 (1080p).mkv"));
+        let rep = scan_folders(&store, &[r.to_path_buf()], true).unwrap();
+        assert_eq!(rep.new_episodes.len(), 1);
+        assert_eq!(rep.new_episodes[0].label, "第 3 集");
+        assert_eq!(store.summaries(&[fr.id]).unwrap()[0].new_count, 1);
+
+        assert_eq!(movie.watch_status, "inbox", "scanned works land in 待整理");
+
+        // Missing file detection.
+        std::fs::remove_file(r.join("Frieren/[SubsPlease] Sousou no Frieren - 01 (1080p).mkv")).unwrap();
+        let rep = scan_folders(&store, &[r.to_path_buf()], true).unwrap();
+        assert_eq!(rep.missing, 1);
+        assert_eq!(store.summaries(&[fr.id]).unwrap()[0].missing_count, 1);
+
+        // Nothing changed: nothing added, nothing missing. Putting the file back restores it.
+        let rep = scan_folders(&store, &[r.to_path_buf()], true).unwrap();
+        assert_eq!(rep.added + rep.missing + rep.restored, 0, "{rep:?}");
+        touch(&r.join("Frieren/[SubsPlease] Sousou no Frieren - 01 (1080p).mkv"));
+        let rep = scan_folders(&store, &[r.to_path_buf()], true).unwrap();
+        assert_eq!((rep.restored, rep.added), (1, 0), "{rep:?}");
+        assert_eq!(store.summaries(&[fr.id]).unwrap()[0].missing_count, 0);
+        std::fs::remove_file(r.join("Frieren/[SubsPlease] Sousou no Frieren - 01 (1080p).mkv")).unwrap();
+        assert_eq!(scan_folders(&store, &[r.to_path_buf()], true).unwrap().missing, 1);
+
+        // Cleaning keeps episodes you touched, drops untouched missing ones.
+        // Build the path the way the walker does (native separators), so this also holds on Windows.
+        let ep2 = r.join("Frieren").join("[SubsPlease] Sousou no Frieren - 02 (1080p).mkv").to_string_lossy().to_string();
+        let m2 = store.media_by_uri(&ep2).unwrap().unwrap();
+        store.save_progress(m2.id, 1400.0, Some(1440.0)).unwrap();
+        std::fs::remove_file(r.join("Frieren/[SubsPlease] Sousou no Frieren - 02 (1080p).mkv")).unwrap();
+        scan_folders(&store, &[r.to_path_buf()], true).unwrap();
+        let before = store.work_detail(fr.id).unwrap().seasons[0].episodes.len();
+        let (_, removed) = store.clean_missing(Some(fr.id)).unwrap();
+        assert_eq!(removed, 1, "episode 1 (untouched) removed, episode 2 (watched) kept");
+        assert_eq!(store.work_detail(fr.id).unwrap().seasons[0].episodes.len(), before - 1);
+    }
+
+    /// A new file must be found even when the folder's timestamp didn't move (Windows can report the
+    /// folder's old time for a while; network drives may never update it).
+    #[cfg(unix)]
+    #[test]
+    fn new_file_found_when_folder_time_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        let show = r.join("Show");
+        touch(&show.join("[Grp] Some Show - 01.mkv"));
+        let store = Store::new(db::open_memory().unwrap());
+        scan_folders(&store, &[r.to_path_buf()], false).unwrap();
+        let before = std::fs::metadata(&show).unwrap().modified().unwrap();
+        touch(&show.join("[Grp] Some Show - 02.mkv"));
+        let d = std::fs::File::open(&show).unwrap();
+        d.set_times(std::fs::FileTimes::new().set_modified(before).set_accessed(before)).unwrap();
+        drop(d);
+        assert_eq!(std::fs::metadata(&show).unwrap().modified().unwrap(), before);
+        let rep = scan_folders(&store, &[r.to_path_buf()], true).unwrap();
+        assert_eq!(rep.new_episodes.len(), 1, "{rep:?}");
+    }
+}

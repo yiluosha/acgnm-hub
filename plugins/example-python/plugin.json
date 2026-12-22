@@ -1,0 +1,8 @@
+{
+  "id": "example",
+  "name": "範例片源（Python）",
+  "command": ["python", "main.py"],
+  "handles": ["^https?://example\\.org/"],
+  "capabilities": ["resolve", "list", "search"],
+  "note": "示範 plugin 協定用，可複製這個資料夾改成你要的網站。"
+}
