@@ -138,6 +138,17 @@ export function toast(msg, { error = false, action, timeout = 3600 } = {}) {
 }
 export const toastErr = (e) => toast(String(e?.message || e), { error: true, timeout: 6000 });
 
+// ── layers: open dialogs and menus, topmost last ──
+const layers = [];
+const dropLayer = (close) => { const i = layers.indexOf(close); if (i >= 0) layers.splice(i, 1); };
+// One listener for all of them, so Escape closes only the topmost.
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || !layers.length) return;
+  if (e.target.dataset?.ownEscape != null) return; // a field in the dialog that uses Escape itself
+  e.stopPropagation();
+  if (!e.repeat) layers.at(-1)();
+}, true);
+
 // ── modal ──
 export function modal(build, { wide = false, onClose } = {}) {
   const root = document.getElementById('overlay-root');
@@ -145,15 +156,14 @@ export function modal(build, { wide = false, onClose } = {}) {
   const close = (v) => {
     if (closed) return;
     closed = true;
+    dropLayer(close);
     bd.remove();
-    document.removeEventListener('keydown', onKey, true);
     onClose?.(v);
   };
   const box = h('div.modal' + (wide ? '.wide' : ''));
   const bd = h('div.backdrop', { onmousedown: (e) => e.target === bd && close() }, box);
-  const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
-  document.addEventListener('keydown', onKey, true);
   append(box, [build(close)]);
+  layers.push(close);
   root.append(bd);
   setTimeout(() => box.querySelector('input, textarea, select, button.primary')?.focus(), 30);
   return close;
@@ -205,12 +215,12 @@ export function menu(anchor, items) {
   el.style.left = x + 'px';
   el.style.top = y + 'px';
   const onDown = (e) => { if (!el.contains(e.target)) close(); };
-  const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
-  setTimeout(() => { document.addEventListener('mousedown', onDown, true); document.addEventListener('keydown', onKey, true); });
+  setTimeout(() => document.addEventListener('mousedown', onDown, true));
+  layers.push(close);
   function close() {
+    dropLayer(close);
     el.remove();
     document.removeEventListener('mousedown', onDown, true);
-    document.removeEventListener('keydown', onKey, true);
     openMenu = null;
   }
   openMenu = close;
