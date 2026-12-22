@@ -183,6 +183,15 @@ fn novel_versions_share_a_volume() {
     s.clear_pins(b, a).unwrap();
     assert!(s.pins(b).unwrap().pins.is_empty());
 
+    // A translation that is gone (or has DRM…) leaves the original.
+    let zh = &v1.media[1].uri;
+    std::fs::rename(zh, format!("{zh}.away")).unwrap();
+    let c = call("read.chapter", json!({ "mediaId": a, "chapter": 0, "pairId": b })).unwrap();
+    assert_eq!(c["blocks"].as_array().unwrap().len(), 5);
+    assert!(c["pairError"].as_str().unwrap().contains("找不到檔案"), "{c}");
+    assert!(call("read.chapter", json!({ "mediaId": b, "chapter": 0, "pairId": a })).is_err(), "the original itself");
+    std::fs::rename(format!("{zh}.away"), zh).unwrap();
+
     assert_eq!(call("read.search", json!({ "mediaId": b, "q": "魔女" })).unwrap().as_array().unwrap().len(), 2);
     assert!(shelf.thumb(&v1.media[0], 0).unwrap().0.starts_with(&[0xff, 0xd8]));
     let txt: i64 = s.conn.query_row("SELECT m.id FROM media m WHERE uri LIKE '%.txt'", [], |r| r.get(0)).unwrap();

@@ -19,10 +19,11 @@ export function novelView(host) {
   const cache = new Map();
   let c = 0, token = 0, cur = Math.min(Math.max(0, host.start || 0), Math.max(0, text.total - 1));
   let ro = null, raf = 0, pin = null;
+  let alone = false; // the other version can't be opened
 
   const chapterOf = (i) => { let k = chapters.findIndex((x) => i < x.start + x.len); return k < 0 ? chapters.length - 1 : k; };
   const vertical = () => !!host.opt('vertical');
-  const both = () => (host.pair() || text.mixed) && host.opt('bilingual') !== 'a';
+  const both = () => !alone && (host.pair() || text.mixed) && host.opt('bilingual') !== 'a';
 
   // ───────── content ─────────
   const key = (k) => `${k}|${both() ? host.pair()?.id || 'split' : ''}`;
@@ -70,6 +71,7 @@ export function novelView(host) {
     if (my !== token) return;
     root.classList.remove('loading');
     c = k;
+    if (d.pairError && !alone) { alone = true; cache.clear(); toastErr(`譯文打不開，只顯示原文：${d.pairError}`); }
     clear(art);
     const p = host.pair();
     if (d.rows) {
@@ -241,6 +243,7 @@ export function novelView(host) {
     /** After a setting changed: `reload` when other text is needed (a language switched on or off). */
     refresh(reload = false) {
       const i = cur;
+      if (reload) alone = false;
       if (reload || !art.firstChild) return void show(c, { at: i });
       look();
       toBlock(i);

@@ -235,15 +235,17 @@ impl Shelf {
         rows
     }
 
-    /// One chapter. With a second version, as rows of matching paragraphs.
+    /// One chapter. With a second version, as rows of matching paragraphs. If that one can't be opened, the
+    /// chapter alone, and why in `pairError`.
     pub fn chapter(&self, m: &Media, n: usize, pair: Option<(&Media, &str)>, split: bool) -> Result<Value> {
         let book = self.text(m)?;
         let Book::Text(t) = &*book else { bail!("這不是小說") };
         let c = t.chapters.get(n).ok_or_else(|| anyhow!("沒有這一章"))?;
         let range = c.start..c.start + c.len;
         let side = |t: &TextBook, r: std::ops::Range<usize>| -> Vec<Value> { r.map(|i| json!([i, t.blocks[i].json()])).collect() };
-        if let Some((pm, pins)) = pair {
-            let other = self.text(pm)?;
+        let mut pair_error = None;
+        let pair = pair.and_then(|(pm, pins)| self.text(pm).map_err(|e| pair_error = Some(e.to_string())).ok().map(|o| (pm, pins, o)));
+        if let Some((pm, pins, other)) = pair {
             let Book::Text(o) = &*other else { bail!("這不是小說") };
             let rows = self.rows(m, t, pm, o, pins);
             // Rows that start in this chapter; translated lines without a partner go with what precedes them.
@@ -268,7 +270,11 @@ impl Shelf {
                 .collect();
             return Ok(json!({ "start": c.start, "len": c.len, "rows": rows }));
         }
-        Ok(json!({ "start": c.start, "len": c.len, "blocks": side(t, range) }))
+        let mut out = json!({ "start": c.start, "len": c.len, "blocks": side(t, range) });
+        if let Some(e) = pair_error {
+            out["pairError"] = json!(e);
+        }
+        Ok(out)
     }
 
     /// Bytes used by thumbnails and unpacked archives.
