@@ -152,10 +152,9 @@ pub fn download_item(app: &AppHandle, item_id: i64) -> Result<i64> {
     let root = st.setting("tracker.downloadDir").as_str().map(PathBuf::from).unwrap_or_else(|| st.paths.default_downloads.clone());
     let dir = tracker::download_dir(&sub, &root);
     let _ = app.emit("tracker", json!({ "type": "download-start", "id": item_id, "title": item.title }));
-    let remote = acgnm_core::provider::RemoteItem { guid: item.guid.clone(), title: item.title.clone(), url: item.url.clone(), episode: item.episode, ..Default::default() };
-    match provider.download(&remote, &dir) {
-        Ok(path) => {
-            let mid = tracker::file_download(&st.store(), item_id, &path)?;
+    let filed = provider.download(&item.remote(), &dir).and_then(|path| tracker::file_download(&st.store(), item_id, &path));
+    match filed {
+        Ok(mid) => {
             let _ = app.emit("tracker", json!({ "type": "download-done", "id": item_id, "mediaId": mid }));
             Ok(mid)
         }

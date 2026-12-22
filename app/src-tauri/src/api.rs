@@ -283,22 +283,11 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
             let providers = st.providers();
             let p = providers.for_url(&url)?;
             let items = p.list(&url)?;
-            let title = opt::<String>(a, "title")?.unwrap_or_else(|| "未命名播放清單".into());
-            let s = st.store();
-            let w = s.create_work(&opt::<String>(a, "kind")?.unwrap_or("anime".into()), &title)?;
-            let sub = Subscription { work_id: w.id, provider: p.info().id, url: url.clone(), action: "add".into(), enabled: true, ..Default::default() };
-            let sub = s.save_subscription(&sub)?;
-            let mut next_no = 1.0;
-            for it in &items {
-                let mut it = it.clone();
-                if it.episode.is_none() {
-                    it.episode = Some(next_no);
-                }
-                next_no = it.episode.unwrap_or(next_no) + 1.0;
-                s.add_remote_item(&sub, &it, &p.info().id, &it.url, false)?;
-            }
-            acgnm_core::tracker::apply(&s, &sub, items)?;
-            v(json!({ "workId": w.id, "count": next_no as i64 - 1 }))
+            let count = items.len();
+            let title = opt::<String>(a, "title")?.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "未命名播放清單".into());
+            let kind = opt::<String>(a, "kind")?.unwrap_or("anime".into());
+            let id = acgnm_core::tracker::import(&st.store(), &p.info().id, &url, &kind, &title, items)?;
+            v(json!({ "workId": id, "count": count }))
         }
 
         // ── tracker (自動抓新集數) ──
@@ -334,25 +323,12 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
                 }
                 "download" => v(tracker_task::download_item(app, id)?),
                 "add" | "play" => {
-                    let mid = {
-                        let s = st.store();
-                        let item = s.get_feed_item(id)?;
-                        if let Some(m) = item.media_id {
-                            m
-                        } else {
-                            let sub = s.get_subscription(item.subscription_id)?;
-                            let remote = acgnm_core::provider::RemoteItem { guid: item.guid.clone(), title: item.title.clone(), url: item.url.clone(), episode: item.episode, ..Default::default() };
-                            let source = if sub.provider == "feed" { "url".to_string() } else { sub.provider.clone() };
-                            let mid = s.add_remote_item(&sub, &remote, &source, &item.url, true)?;
-                            s.conn.execute("UPDATE feed_items SET status='added', media_id=?2 WHERE id=?1", rusqlite_params(id, mid))?;
-                            mid
-                        }
-                    };
+                    let mid = acgnm_core::tracker::add_found(&st.store(), id)?;
                     if action == "play" { player::play(app, mid, None) } else { v(mid) }
                 }
                 "open" => {
                     let item = st.store().get_feed_item(id)?;
-                    app.opener().open_url(&item.url, None::<&str>)?;
+                    app.opener().open_url(item.download_url.as_ref().unwrap_or(&item.url), None::<&str>)?;
                     ok()
                 }
                 _ => bail!("未知的動作 {action}"),
@@ -439,10 +415,6 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
             None => acgnm_core::api::dispatch(&st.store(), method, a).unwrap_or_else(|| Err(anyhow!("未知的 API：{method}"))),
         },
     }
-}
-
-fn rusqlite_params(a: i64, b: i64) -> [i64; 2] {
-    [a, b]
 }
 
 fn main_window(app: &AppHandle) -> Result<tauri::WebviewWindow> {
