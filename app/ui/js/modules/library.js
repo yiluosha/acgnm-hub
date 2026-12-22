@@ -8,10 +8,14 @@ const state = { kind: null, status: null, tags: [], doujin: null, sort: 'recent'
 
 export async function renderLibrary(page, params = {}) {
   if (params.kind !== undefined) state.kind = params.kind;
-  if (params.tagId) state.tags = [params.tagId];
+  if (params.tagId) { // followed a tag: everything that has it. Only once, a refresh keeps what was changed since.
+    Object.assign(state, { tags: [params.tagId], status: null, doujin: null, query: '' });
+    delete params.tagId;
+  }
   if (params.status !== undefined) state.status = params.status;
   if (params.doujin !== undefined) state.doujin = params.doujin;
   const allTags = await call('tags.list');
+  state.tags = state.tags.filter((id) => allTags.some((t) => t.id === id)); // merged or deleted since
   const results = h('div');
   const art = state.kind === 'illustration';
   let wall = null;
@@ -50,7 +54,9 @@ export async function renderLibrary(page, params = {}) {
   const filtered = () => state.query || state.tags.length || state.status || state.doujin != null;
   async function load() {
     try {
-      const ws = await call('works.list', { filter: { kind: state.kind, notKinds: state.kind ? [] : ['illustration'], watchStatus: state.status, doujin: state.doujin, tagIds: state.tags, tagMode: 'all', query: state.query, sort: art && state.sort === 'recent' ? 'added' : state.sort, limit: art ? 20000 : 2000 } });
+      // Pictures would drown everything else in "all", but whoever picked a tag wants all that has it.
+      const notKinds = state.kind || state.tags.length ? [] : ['illustration'];
+      const ws = await call('works.list', { filter: { kind: state.kind, notKinds, watchStatus: state.status, doujin: state.doujin, tagIds: state.tags, tagMode: 'all', query: state.query, sort: art && state.sort === 'recent' ? 'added' : state.sort, limit: art ? 20000 : 2000 } });
       wall?.stop();
       wall = null;
       clear(results);
