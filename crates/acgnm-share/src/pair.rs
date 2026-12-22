@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const PAIR_TIME: Duration = Duration::from_secs(300);
@@ -67,7 +67,7 @@ impl Pairing {
 
 pub struct Device {
     pub id: i64,
-    pub name: String,
+    pub name: Mutex<String>,
     /// Cleared on revoke: running streams look at it and stop.
     pub alive: AtomicBool,
     pub last_seen: AtomicI64,
@@ -92,7 +92,7 @@ impl Devices {
     pub fn load(s: &Store) -> Result<Self> {
         let mut st = s.conn.prepare("SELECT token_hash, id, name, COALESCE(last_seen, 0) FROM share_devices")?;
         let rows = st.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, Arc::new(Device { id: r.get(1)?, name: r.get(2)?, alive: AtomicBool::new(true), last_seen: AtomicI64::new(r.get(3)?) })))
+            Ok((r.get::<_, String>(0)?, Arc::new(Device { id: r.get(1)?, name: Mutex::new(r.get(2)?), alive: AtomicBool::new(true), last_seen: AtomicI64::new(r.get(3)?) })))
         })?;
         Ok(Devices(rows.collect::<Result<_, _>>()?))
     }
@@ -108,9 +108,17 @@ impl Devices {
         let token = random_hex(32);
         let t = now();
         s.conn.execute("INSERT INTO share_devices (name, token_hash, created_at, last_seen) VALUES (?1, ?2, ?3, ?3)", (&name, hash(&token), t))?;
-        let d = Arc::new(Device { id: s.conn.last_insert_rowid(), name, alive: AtomicBool::new(true), last_seen: AtomicI64::new(t) });
+        let d = Arc::new(Device { id: s.conn.last_insert_rowid(), name: Mutex::new(name), alive: AtomicBool::new(true), last_seen: AtomicI64::new(t) });
         self.0.insert(hash(&token), d.clone());
         Ok((token, d))
+    }
+
+    pub fn rename(&self, s: &Store, id: i64, name: &str) -> Result<()> {
+        s.conn.execute("UPDATE share_devices SET name=?2 WHERE id=?1", (id, name))?;
+        if let Some(d) = self.0.values().find(|d| d.id == id) {
+            *crate::lock(&d.name) = name.to_string();
+        }
+        Ok(())
     }
 
     pub fn revoke(&mut self, s: &Store, id: i64) -> Result<()> {
