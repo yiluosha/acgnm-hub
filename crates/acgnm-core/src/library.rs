@@ -321,8 +321,7 @@ impl Store {
         tx.execute("INSERT OR IGNORE INTO work_creators (work_id, creator_id, role) SELECT ?1, creator_id, role FROM work_creators WHERE work_id=?2", params![into, from])?;
         tx.execute("INSERT OR IGNORE INTO relations (from_work, to_work, kind) SELECT ?1, to_work, kind FROM relations WHERE from_work=?2 AND to_work<>?1", params![into, from])?;
         tx.execute("INSERT OR IGNORE INTO relations (from_work, to_work, kind) SELECT from_work, ?1, kind FROM relations WHERE to_work=?2 AND from_work<>?1", params![into, from])?;
-        tx.execute("UPDATE comments SET target_id=?1 WHERE target_type='work' AND target_id=?2", params![into, from])?;
-        tx.execute("INSERT OR IGNORE INTO ratings (target_type, target_id, score, updated_at) SELECT 'work', ?1, score, updated_at FROM ratings WHERE target_type='work' AND target_id=?2", params![into, from])?;
+        self.move_feedback("work", from, "work", into)?;
         tx.execute("INSERT OR IGNORE INTO work_keys (work_id, key) SELECT ?1, key FROM work_keys WHERE work_id=?2", params![into, from])?;
         tx.execute("UPDATE subscriptions SET work_id=?1 WHERE work_id=?2", params![into, from])?;
         tx.execute("UPDATE works SET doujin=1 WHERE id=?1 AND doujin=0 AND EXISTS (SELECT 1 FROM works WHERE id=?2 AND doujin=1)", params![into, from])?;
@@ -334,7 +333,6 @@ impl Store {
                (SELECT min(id) FROM doujin_origins GROUP BY work_id, COALESCE('w'||origin_work_id, 'u'||universe_id, 'n'||lower(name)))",
             [],
         )?;
-        tx.execute("DELETE FROM ratings WHERE target_type='work' AND target_id=?1", [from])?;
         tx.execute("DELETE FROM works WHERE id=?1", [from])?;
         tx.commit()?;
         // Fold title of merged work into alt titles.
@@ -830,6 +828,21 @@ impl Store {
 
     pub fn attach_media(&self, media_id: i64, episode_id: Option<i64>) -> Result<()> {
         self.conn.execute("UPDATE media SET episode_id=?2 WHERE id=?1", params![media_id, episode_id])?;
+        if let Some(e) = episode_id {
+            // Rated or commented on while it was a loose file: from now on that is about the episode.
+            self.move_feedback("media", media_id, "episode", e)?;
+        }
+        Ok(())
+    }
+
+    /// Hand comments and the rating over to another target, which keeps its own rating if it has one.
+    fn move_feedback(&self, from_type: &str, from: i64, to_type: &str, to: i64) -> Result<()> {
+        self.conn.execute("UPDATE comments SET target_type=?3, target_id=?4 WHERE target_type=?1 AND target_id=?2", params![from_type, from, to_type, to])?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO ratings (target_type, target_id, score, updated_at) SELECT ?3, ?4, score, updated_at FROM ratings WHERE target_type=?1 AND target_id=?2",
+            params![from_type, from, to_type, to],
+        )?;
+        self.conn.execute("DELETE FROM ratings WHERE target_type=?1 AND target_id=?2", params![from_type, from])?;
         Ok(())
     }
 
@@ -866,8 +879,8 @@ impl Store {
         for e in eps {
             let touched: i64 = tx.query_row(
                 "SELECT (SELECT COUNT(*) FROM progress p JOIN media m ON m.id=p.media_id WHERE m.episode_id=?1)
-                      + (SELECT COUNT(*) FROM comments WHERE target_type='episode' AND target_id=?1)
-                      + (SELECT COUNT(*) FROM ratings WHERE target_type='episode' AND target_id=?1)",
+                      + (SELECT COUNT(*) FROM comments WHERE (target_type='episode' AND target_id=?1) OR (target_type='media' AND target_id IN (SELECT id FROM media WHERE episode_id=?1)))
+                      + (SELECT COUNT(*) FROM ratings WHERE (target_type='episode' AND target_id=?1) OR (target_type='media' AND target_id IN (SELECT id FROM media WHERE episode_id=?1)))",
                 [e],
                 |r| r.get(0),
             )?;

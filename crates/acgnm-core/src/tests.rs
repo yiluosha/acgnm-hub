@@ -274,3 +274,41 @@ fn deleted_files_are_never_offered() {
     s.conn.execute("UPDATE media SET missing=1 WHERE id=?1", [loose]).unwrap();
     assert!(s.continue_watching(5).unwrap().iter().all(|c| c.media_id != loose));
 }
+
+#[test]
+fn feedback_on_a_loose_video_follows_it_into_the_library() {
+    let s = store();
+    let (w, se, _, _) = series(&s, "Show", 1);
+    let m = s.get_or_create_media("local", "/Show/2.mkv", "").unwrap().id;
+    s.set_rating("media", m, Some(8.0)).unwrap();
+    s.add_comment("media", m, "好 @01:00", None).unwrap();
+    let e = s.add_episode(se, Some(2.0), "", "main").unwrap().id;
+    s.attach_media(m, Some(e)).unwrap();
+    let c = s.play_context(m).unwrap();
+    assert_eq!((c.score, c.marks.len()), (Some(8.0), 1));
+    assert_eq!(s.list_comments("episode", e, false).unwrap().len(), 1);
+    assert_eq!(s.comment_count("media", m).unwrap(), 0);
+    assert_eq!(s.get_rating("media", m).unwrap(), None);
+    s.conn.execute("UPDATE media SET missing=1", []).unwrap();
+    assert_eq!(s.clean_missing(Some(w)).unwrap(), (1, 1), "only the episode nobody touched");
+    assert_eq!(s.list_comments("episode", e, false).unwrap().len(), 1);
+}
+
+#[test]
+fn feedback_an_older_version_left_on_filed_media_is_moved_on_open() {
+    let t = tempfile::tempdir().unwrap();
+    let path = t.path().join("library.db");
+    let (w, e) = {
+        let s = Store::new(db::open(&path).unwrap());
+        let (w, _, eps, m) = series(&s, "Show", 1);
+        s.set_rating("media", m[0], Some(7.0)).unwrap();
+        s.add_comment("media", m[0], "舊的", None).unwrap();
+        s.conn.execute("UPDATE media SET missing=1", []).unwrap();
+        assert_eq!(s.clean_missing(Some(w)).unwrap(), (0, 0));
+        (w, eps[0])
+    };
+    let s = Store::new(db::open(&path).unwrap());
+    assert_eq!(s.get_rating("episode", e).unwrap(), Some(7.0));
+    assert_eq!(s.list_comments("episode", e, false).unwrap().len(), 1);
+    assert_eq!(s.work_detail(w).unwrap().seasons[0].episodes[0].score, Some(7.0));
+}
