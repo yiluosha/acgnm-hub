@@ -142,6 +142,7 @@ function onMpv(m) {
     case 'speed': updateSpeed(); break;
     case 'paused-for-cache': case 'seeking': updateBuffering(); break;
     case 'duration': case 'demuxer-cache-time': case 'chapter-list': case 'ab-loop-a': case 'ab-loop-b': renderSeekDecor(); break;
+    case 'sub-delay': case 'audio-delay': el.popSync?.(); break;
     case 'track-list': case 'sid': case 'aid': if (S.pop === 'subs' || S.pop === 'audio') renderPop(); break;
   }
 }
@@ -348,7 +349,7 @@ function updateSpeed() {
   const s = S.props.speed ?? 1;
   el.speedBtn.innerHTML = `${fmtSpeed(s)}<span class="tip">速度（Shift+. / Shift+,）</span>`;
   el.speedBtn.classList.toggle('active', Math.abs(s - 1) > 0.001);
-  if (S.pop === 'speed') renderPop();
+  if (S.pop === 'speed') el.popSync?.();
 }
 function updateBuffering() {
   clear(el.center);
@@ -465,22 +466,32 @@ function showResume(at) {
 
 // ── popovers ──
 function togglePop(name) { S.pop === name ? closePop() : ((S.pop = name), renderPop(), wake(true)); }
-function closePop() { S.pop = null; clear(el.popWrap); wake(); }
+function closePop() { S.pop = null; el.popSync = null; clear(el.popWrap); wake(); }
 function renderPop() {
   clear(el.popWrap);
+  el.popSync = null; // brings the open popover up to date without replacing what the mouse holds
   if (!S.pop) return;
   const box = h('div.pl-pop', { onclick: (e) => e.stopPropagation() });
   if (S.pop === 'speed') {
     const max = app.settings['player.maxSpeed'] || 4;
-    const s = S.props.speed ?? 1;
-    const big = h('div.speed-big', s.toFixed(1) + '×');
-    const r = h('input', { type: 'range', min: 0.1, max, step: 0.1, value: s });
-    rangeFill(r);
-    r.oninput = () => { rangeFill(r); big.textContent = (+r.value).toFixed(1) + '×'; set('speed', +r.value); };
+    const big = h('div.speed-big');
+    const r = h('input', { type: 'range', min: 0.1, max, step: 0.1 });
+    const presets = [0.5, 0.75, 1, 1.1, 1.2, 1.25, 1.3, 1.5, 1.75, 2].map((p) => [p, h('button', { onclick: () => set('speed', p) }, p + '×')]);
+    let held = false;
+    r.oninput = () => { held = true; rangeFill(r); big.textContent = fmtSpeed(r.value); set('speed', +r.value); };
+    r.onchange = r.onblur = () => { held = false; };
+    el.popSync = () => {
+      const s = S.props.speed ?? 1;
+      for (const [p, b] of presets) b.classList.toggle('active', Math.abs(p - s) < 0.001);
+      if (held) return;
+      big.textContent = fmtSpeed(s);
+      r.value = s;
+      rangeFill(r);
+    };
+    el.popSync();
     box.append(h('h4', '播放速度', h('span', '每格 0.1×')), big,
       h('div.speed-row', h('button.pbtn.text', { onclick: () => changeSpeed(-0.1), title: '−0.1×' }, '−'), r, h('button.pbtn.text', { onclick: () => changeSpeed(0.1), title: '+0.1×' }, '+')),
-      h('div.presets', [0.5, 0.75, 1, 1.1, 1.2, 1.25, 1.3, 1.5, 1.75, 2].map((p) =>
-        h('button' + (Math.abs(p - s) < 0.001 ? '.active' : ''), { onclick: () => set('speed', p) }, p + '×'))));
+      h('div.presets', presets.map(([, b]) => b)));
   } else if (S.pop === 'subs' || S.pop === 'audio') {
     const type = S.pop === 'subs' ? 'sub' : 'audio';
     const tracks = (S.props['track-list'] || []).filter((t) => t.type === type);
@@ -494,16 +505,19 @@ function renderPop() {
     }
     if (!tracks.length) box.append(h('div.opt', { style: { opacity: .6 } }, type === 'sub' ? '沒有字幕軌' : '沒有音軌'));
     if (type === 'sub') {
-      const delay = S.props['sub-delay'] || 0;
-      box.append(h('hr'),
-        h('div.nudge', '字幕延遲', h('span.spacer'), h('button', { onclick: () => cmd('add', 'sub-delay', -0.1) }, '−'), h('span.num', { style: { minWidth: '52px', textAlign: 'center' } }, (delay >= 0 ? '+' : '') + delay.toFixed(1) + 's'), h('button', { onclick: () => cmd('add', 'sub-delay', 0.1) }, '+')),
+      box.append(h('hr'), delayRow('字幕延遲', 'sub-delay', 0.1, 1),
         h('button.opt', { onclick: () => call('player.addSubtitle').catch(toastErr) }, '載入字幕檔…'));
     } else {
-      const delay = S.props['audio-delay'] || 0;
-      box.append(h('hr'), h('div.nudge', '音訊延遲', h('span.spacer'), h('button', { onclick: () => cmd('add', 'audio-delay', -0.05) }, '−'), h('span.num', { style: { minWidth: '52px', textAlign: 'center' } }, (delay >= 0 ? '+' : '') + delay.toFixed(2) + 's'), h('button', { onclick: () => cmd('add', 'audio-delay', 0.05) }, '+')));
+      box.append(h('hr'), delayRow('音訊延遲', 'audio-delay', 0.05, 2));
     }
   }
   el.popWrap.append(box);
+}
+function delayRow(label, prop, step, digits) {
+  const num = h('span.num', { style: { minWidth: '52px', textAlign: 'center' } });
+  el.popSync = () => { const v = Math.round((S.props[prop] || 0) * 1000) / 1000 || 0; num.textContent = (v >= 0 ? '+' : '') + v.toFixed(digits) + 's'; };
+  el.popSync();
+  return h('div.nudge', label, h('span.spacer'), h('button', { onclick: () => cmd('add', prop, -step) }, '−'), num, h('button', { onclick: () => cmd('add', prop, step) }, '+'));
 }
 
 function moreMenu(anchor) {
