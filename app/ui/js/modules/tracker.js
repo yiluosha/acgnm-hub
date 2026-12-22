@@ -78,11 +78,8 @@ function itemRow(it) {
 async function act(it, action) {
   try {
     if (action === 'download') { asked.add(it.id); toast('開始下載…'); }
-    const r = await call('tracker.itemAction', { id: it.id, action });
-    if (action === 'play' && r?.context && !r.external) {
-      const { playMedia: pm } = await import('./player.js');
-      pm(r.context.media.id);
-    }
+    const r = await call('tracker.itemAction', { id: it.id, action: action === 'play' ? 'add' : action });
+    if (action === 'play') await playMedia(r);
     if (action === 'download') toast('下載完成，已加入作品庫');
     router.refresh();
   } catch (e) { toastErr(e); }
