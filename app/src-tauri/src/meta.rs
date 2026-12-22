@@ -19,7 +19,7 @@ const FIELDS: &str = r#"
   genres
   studios(isMain: true) { nodes { name } }
   staff(perPage: 8, sort: RELEVANCE) { edges { role node { name { full native } } } }
-  relations { edges { relationType node { id type format title { romaji native } seasonYear startDate { year } } } }
+  relations { edges { relationType(version: 2) node { id type format title { romaji native } seasonYear startDate { year } } } }
 "#;
 
 fn agent() -> ureq::Agent {
@@ -103,14 +103,33 @@ pub fn download_cover(url: &str, covers_dir: &Path, name: &str) -> Result<String
 }
 
 /// Fill a work from an AniList entry. Fetching happens before the store is locked.
-pub fn fetch_for_apply(anilist_id: i64, covers_dir: &Path, work_id: i64) -> Result<(Value, Option<String>)> {
+pub fn fetch_for_apply(anilist_id: i64, covers_dir: &Path, cover_name: &str) -> Result<(Value, Option<String>)> {
     let m = fetch(anilist_id)?;
     let cover_url = m["coverImage"]["extraLarge"].as_str().or(m["coverImage"]["large"].as_str());
     let cover = match cover_url {
-        Some(u) => download_cover(u, covers_dir, &format!("w{work_id}-al{anilist_id}")).ok(),
+        Some(u) => download_cover(u, covers_dir, &format!("{cover_name}-al{anilist_id}")).ok(),
         None => None,
     };
     Ok((m, cover))
+}
+
+/// Create a work from a fetched entry and link it to `work_id`. Leaves nothing behind when it fails.
+pub fn add_related(store: &Store, work_id: i64, kind: &str, title: &str, relation: &str, m: &Value, cover: Option<String>) -> Result<i64> {
+    let id = store.create_work(kind, title)?.id;
+    if let Err(e) = store.set_relation(work_id, id, relation).and_then(|_| apply(store, id, m, cover, true)) {
+        let _ = store.delete_work(id);
+        return Err(e);
+    }
+    Ok(id)
+}
+
+/// AniList staff roles, which may end in a note like "(Novel)" or "(eps 1-12)".
+fn staff_role(role: &str) -> Option<&'static str> {
+    match role {
+        "Story" => Some("original"),
+        "Director" => Some("director"),
+        _ => ["Original Creator", "Original Story", "Story & Art"].iter().any(|r| role.starts_with(r)).then_some("original"),
+    }
 }
 
 pub fn apply(store: &Store, work_id: i64, m: &Value, cover: Option<String>, add_genres: bool) -> Result<Value> {
@@ -146,15 +165,8 @@ pub fn apply(store: &Store, work_id: i64, m: &Value, cover: Option<String>, add_
         store.add_work_creator(work_id, s, "studio")?;
     }
     for e in m["staff"]["edges"].as_array().into_iter().flatten() {
-        let role = e["role"].as_str().unwrap_or("");
         let name = e["node"]["name"]["native"].as_str().filter(|s| !s.is_empty()).or(e["node"]["name"]["full"].as_str()).unwrap_or("");
-        let r = if role.starts_with("Original Creator") || role.starts_with("Story & Art") || role == "Story" {
-            "original"
-        } else if role == "Director" {
-            "director"
-        } else {
-            continue;
-        };
+        let Some(r) = e["role"].as_str().and_then(staff_role) else { continue };
         if !name.is_empty() {
             store.add_work_creator(work_id, name, r)?;
         }
@@ -185,4 +197,37 @@ pub fn apply(store: &Store, work_id: i64, m: &Value, cover: Option<String>, add_
     }
     let _ = title_key; // matching uses work keys via find_work_by_title
     Ok(json!({ "linked": linked, "unlinked": unlinked }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn library() -> (Store, i64) {
+        let store = Store::new(acgnm_core::db::open_memory().unwrap());
+        let id = store.create_work("anime", "Show").unwrap().id;
+        (store, id)
+    }
+
+    #[test]
+    fn original_story_is_the_original_author() {
+        let (store, id) = library();
+        let staff = |role: &str, name: &str| json!({ "role": role, "node": { "name": { "full": name } } });
+        let m = json!({ "id": 1, "staff": { "edges": [staff("Original Story", "A"), staff("Original Character Design", "B"), staff("Director", "C")] } });
+        apply(&store, id, &m, None, true).unwrap();
+        let mut got: Vec<_> = store.work_creators(id).unwrap().into_iter().map(|c| (c.creator.name, c.role)).collect();
+        got.sort();
+        assert_eq!(got, [("A".to_string(), "original".to_string()), ("C".to_string(), "director".to_string())]);
+    }
+
+    #[test]
+    fn failed_related_work_leaves_nothing() {
+        let (store, id) = library();
+        let works = || store.conn.query_row("SELECT COUNT(*) FROM works", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert!(add_related(&store, id, "comic", "Manga", "no such relation", &json!({ "id": 2 }), None).is_err());
+        assert_eq!(works(), 1);
+        let new = add_related(&store, id, "comic", "Manga", "source", &json!({ "id": 2, "type": "MANGA" }), None).unwrap();
+        assert_eq!(store.related_works(id).unwrap()[0].relation, "source");
+        assert_eq!((works(), store.get_work(new).unwrap().kind.as_str()), (2, "comic"));
+    }
 }

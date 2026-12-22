@@ -380,23 +380,16 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
         "meta.search" => meta::search(&arg::<String>(a, "q")?, &opt::<String>(a, "kind")?.unwrap_or("anime".into())),
         "meta.apply" => {
             let work_id: i64 = arg(a, "workId")?;
-            let (m, cover) = meta::fetch_for_apply(arg(a, "anilistId")?, &st.paths.covers_dir, work_id)?;
+            let (m, cover) = meta::fetch_for_apply(arg(a, "anilistId")?, &st.paths.covers_dir, &format!("w{work_id}"))?;
             let s = st.store();
             meta::apply(&s, work_id, &m, cover, opt::<bool>(a, "genres")?.unwrap_or(true))
         }
         "meta.addRelated" => {
-            // Create a work for a related AniList entry and link it.
+            // Create a work for a related AniList entry and link it. The network comes first: it is what fails.
             let work_id: i64 = arg(a, "workId")?;
-            let al: i64 = arg(a, "anilistId")?;
-            let new_id = {
-                let s = st.store();
-                let w = s.create_work(&opt::<String>(a, "kind")?.unwrap_or("anime".into()), &arg::<String>(a, "title")?)?;
-                s.set_relation(work_id, w.id, &arg::<String>(a, "relation")?)?;
-                w.id
-            };
-            let (m, cover) = meta::fetch_for_apply(al, &st.paths.covers_dir, new_id)?;
-            meta::apply(&st.store(), new_id, &m, cover, true)?;
-            v(new_id)
+            let (m, cover) = meta::fetch_for_apply(arg(a, "anilistId")?, &st.paths.covers_dir, &format!("w{work_id}-rel"))?;
+            let kind = opt::<String>(a, "kind")?.unwrap_or("anime".into());
+            v(meta::add_related(&st.store(), work_id, &kind, &arg::<String>(a, "title")?, &arg::<String>(a, "relation")?, &m, cover)?)
         }
 
         // ── window & system ──
