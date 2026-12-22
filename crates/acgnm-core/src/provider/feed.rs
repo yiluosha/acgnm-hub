@@ -144,8 +144,10 @@ pub fn http_download(url: &str, dir: &Path, title: &str) -> Result<PathBuf> {
     let path_part = url.split(['?', '#']).next().unwrap_or(url);
     let ext = path_part.rsplit('.').next().filter(|e| crate::parse::is_video_ext(e)).unwrap_or("mp4");
     let stem: String = title.chars().map(|c| if r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).take(150).collect();
-    let target = dir.join(format!("{}.{ext}", if stem.trim().is_empty() { "download" } else { stem.trim() }));
-    let tmp = target.with_extension(format!("{ext}.part"));
+    let stem = if stem.trim().is_empty() { "download" } else { stem.trim() };
+    // Named after the address too: another item of the same title may be downloading.
+    let id = url.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    let tmp = dir.join(format!("{stem}.{id:016x}.part"));
     let resp = http_agent().get(url).call().map_err(|e| anyhow!("下載失敗：{e}"))?;
     let mut reader = resp.into_reader();
     let mut f = std::fs::File::create(&tmp)?;
@@ -158,13 +160,83 @@ pub fn http_download(url: &str, dir: &Path, title: &str) -> Result<PathBuf> {
         f.write_all(&buf[..n])?;
     }
     drop(f);
-    std::fs::rename(&tmp, &target)?;
-    Ok(target)
+    keep_download(&tmp, dir, stem, ext)
+}
+
+/// Give a finished download its name. Another file of that name stays; the same file again takes its place.
+fn keep_download(tmp: &Path, dir: &Path, stem: &str, ext: &str) -> Result<PathBuf> {
+    for n in 1.. {
+        let target = dir.join(if n == 1 { format!("{stem}.{ext}") } else { format!("{stem} ({n}).{ext}") });
+        // Taking the name first: two downloads may end at the same moment.
+        match std::fs::File::create_new(&target) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !same_content(tmp, &target).unwrap_or(false) {
+                    continue;
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+        std::fs::rename(tmp, &target)?;
+        return Ok(target);
+    }
+    unreachable!()
+}
+
+fn same_content(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let (mut a, mut b) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+    let len = a.metadata()?.len();
+    if len != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut x, mut y) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+    let mut left = len;
+    while left > 0 {
+        let n = left.min(1 << 16) as usize;
+        a.read_exact(&mut x[..n])?;
+        b.read_exact(&mut y[..n])?;
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+        left -= n as u64;
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Answers every request with its path as the body.
+    fn echo_server() -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                let mut head = vec![];
+                let mut b = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && s.read(&mut b).unwrap_or(0) == 1 {
+                    head.push(b[0]);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let path = head.split(' ').nth(1).unwrap_or("");
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{path}", path.len());
+            }
+        });
+        base
+    }
+
+    #[test]
+    fn downloads_of_one_title_keep_their_own_files() {
+        let (base, dir) = (echo_server(), tempfile::tempdir().unwrap());
+        let get = |f: &str| http_download(&format!("{base}/{f}"), dir.path(), "Interview").unwrap();
+        let (a, b) = (get("a.mp4"), get("b.mp4"));
+        assert_eq!((std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap()), (b"/a.mp4".to_vec(), b"/b.mp4".to_vec()));
+        assert_eq!((get("a.mp4"), get("b.mp4")), (a, b), "the same file again is not another one");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
     #[test]
     fn rss_and_atom() {
         let rss = r#"<?xml version="1.0"?><rss><channel><title>x</title>
