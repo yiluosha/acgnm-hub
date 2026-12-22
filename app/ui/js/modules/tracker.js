@@ -1,5 +1,5 @@
 // 自動抓新集數: inbox of new items + subscriptions.
-import { h, clear, toast, toastErr, modal, confirmBox, relTime, menu } from '../util.js';
+import { h, clear, toast, toastErr, modal, confirmBox, relTime, menu, busy, working } from '../util.js';
 import { call, listen } from '../api.js';
 import { icon } from '../icons.js';
 import { router } from '../router.js';
@@ -9,17 +9,25 @@ import { playMedia } from './player.js';
 const ACTIONS = { notify: '只通知我', add: '自動加入作品庫（串流播放）', download: '自動下載', open: '交給系統預設程式開啟（例如你的下載工具）' };
 const STATUS = { new: ['新', 'new'], added: ['已加入', 'ok'], downloaded: ['已下載', 'ok'], ignored: ['已忽略', ''], baseline: ['既有', ''], failed: ['失敗', 'err'] };
 
+// What is going on now, as told by the events: checks and downloads also start in the background.
+let checking = false;
+let runBtn = null;
+const downloading = new Set(); // feed item ids
+const asked = new Set(); // downloads started from this page, which reports on them itself
+const showChecking = () => { if (runBtn) { runBtn.disabled = checking; runBtn.classList.toggle('busy', checking); } };
+
 export async function renderTracker(page) {
   const [items, subs, settings] = await Promise.all([call('tracker.items', { limit: 200 }), call('tracker.list'), call('settings.get')]);
-  const runBtn = h('button.btn.primary', { html: icon('refresh') + '立即檢查全部', onclick: async () => {
-    runBtn.disabled = true;
-    runBtn.innerHTML = '<span class="spinner"></span> 檢查中…';
+  runBtn = h('button.btn.primary', { html: icon('refresh') + '立即檢查全部', onclick: async () => {
     try {
       const r = await call('tracker.runAll');
-      toast(r.busy ? '背景正在檢查，稍後再看。' : r.newCount ? `找到 ${r.newCount} 個新集數` : '目前沒有新集數');
-      router.refresh();
-    } catch (e) { toastErr(e); runBtn.disabled = false; }
+      if (r.busy) return void toast('背景正在檢查，稍後再看。');
+      const failed = r.subscriptions.filter((s) => s.error).length;
+      if (failed) toast(`${failed} 個來源檢查失敗，原因寫在下面的清單。`, { error: true });
+      else if (!r.newCount) toast('目前沒有新集數'); // new ones are announced by 'done'
+    } catch (e) { toastErr(e); }
   } });
+  showChecking();
   page.append(h('div.lib-head', h('h1', '追蹤新集數'), h('span.spacer'), runBtn),
     h('div.muted', { style: { marginTop: '-8px' } }, {
       startup: '每次開啟程式時檢查一次作品庫資料夾和下面的追蹤來源。程式關掉時不會在背景執行。',
@@ -43,24 +51,25 @@ export async function renderTracker(page) {
         h('div.url', s.url),
         h('div.muted', { style: { fontSize: '12px' } }, s.lastError ? h('span', { style: { color: 'var(--red)' } }, '錯誤：' + s.lastError) : s.lastChecked ? `上次檢查 ${relTime(s.lastChecked)}` : '還沒檢查')),
       h('div.row',
-        h('button.btn.sm', { onclick: async (e) => { e.target.disabled = true; try { const r = await call('tracker.check', { id: s.id }); toast(r.error ? '檢查失敗：' + r.error : `找到 ${r.found} 個項目，${r.newItems?.length || 0} 個是新的`); router.refresh(); } catch (er) { toastErr(er); } } }, '檢查'),
+        h('button.btn.sm', { onclick: (e) => busy(e.currentTarget, async () => { const r = await call('tracker.check', { id: s.id }); toast(r.error ? '檢查失敗：' + r.error : `找到 ${r.found} 個項目，${r.newItems?.length || 0} 個是新的`, { error: !!r.error }); router.refresh(); }) }, '檢查'),
         h('button.icon-btn.sm', { html: icon('edit'), onclick: async () => { const d = await call('works.get', { id: s.workId }); subscriptionDialog({ workId: s.workId, seasons: d.seasons, sub: s, onSaved: () => router.refresh() }); } }))));
   }
   page.append(section('追蹤來源', subs.length, subBox));
 }
 
 function itemRow(it) {
-  const [label, cls] = STATUS[it.status] || [it.status, ''];
+  const loading = downloading.has(it.id);
+  const [label, cls] = loading ? ['下載中…', 'accent'] : STATUS[it.status] || [it.status, ''];
   return h('div.inbox-item',
     h('div', { style: { minWidth: 0 } },
       h('div.row', h('span', { style: { fontWeight: 600 } }, it.workTitle), it.episode != null ? h('span.badge', `第 ${it.episode} 集`) : null, h('span.badge' + (cls ? '.' + cls : ''), label)),
       h('div.muted.ellipsis', { style: { fontSize: '12.5px' } }, it.title),
       h('div.muted', { style: { fontSize: '11.5px' } }, relTime(it.published || it.foundAt))),
     h('div.row',
-      it.mediaId ? h('button.btn.sm.primary', { onclick: () => playMedia(it.mediaId), html: icon('play') + '播放' }) : h('button.btn.sm.primary', { onclick: () => act(it, 'play'), html: icon('play') + '播放' }),
+      it.mediaId ? h('button.btn.sm.primary', { onclick: () => playMedia(it.mediaId), html: icon('play') + '播放' }) : h('button.btn.sm.primary', { onclick: (e) => busy(e.currentTarget, () => act(it, 'play')), html: icon('play') + '播放' }),
       h('button.icon-btn.sm', { title: '更多', html: icon('more'), onclick: (e) => menu(e.currentTarget, [
         !it.mediaId ? { text: '加入作品庫', icon: 'plus', run: () => act(it, 'add') } : null,
-        { text: '下載', icon: 'download', run: () => act(it, 'download') },
+        loading ? null : { text: '下載', icon: 'download', run: () => act(it, 'download') },
         { text: '用系統預設程式開啟', icon: 'globe', run: () => act(it, 'open') },
         it.status === 'new' ? { text: '忽略', icon: 'x', run: () => act(it, 'ignore') } : null,
       ]) })));
@@ -68,7 +77,7 @@ function itemRow(it) {
 
 async function act(it, action) {
   try {
-    if (action === 'download') toast('開始下載…');
+    if (action === 'download') { asked.add(it.id); toast('開始下載…'); }
     const r = await call('tracker.itemAction', { id: it.id, action });
     if (action === 'play' && r?.context && !r.external) {
       const { playMedia: pm } = await import('./player.js');
@@ -137,23 +146,31 @@ export async function subscriptionDialog({ workId, seasons, sub, onSaved }) {
         h('span.spacer'),
         h('button.btn.ghost', { onclick: () => close() }, '取消'),
         h('button.btn.primary', { onclick: async () => {
+          let saved;
           try {
-            const saved = await call('tracker.save', { sub: { ...s, provider: prov.value, url: url.value, includePattern: inc.value, excludePattern: exc.value, action: action.value, targetDir: dir.value, enabled: enabled.checked, seasonId: season.value ? +season.value : null } });
-            close();
-            toast('已儲存，正在第一次檢查…');
-            call('tracker.check', { id: saved.id }).then((r) => { toast(r.error ? '檢查失敗：' + r.error : `讀到 ${r.found} 個項目`); onSaved?.(); }).catch(toastErr);
-          } catch (e) { toastErr(e); }
+            saved = await call('tracker.save', { sub: { ...s, provider: prov.value, url: url.value, includePattern: inc.value, excludePattern: exc.value, action: action.value, targetDir: dir.value, enabled: enabled.checked, seasonId: season.value ? +season.value : null } });
+          } catch (e) { return toastErr(e); }
+          close();
+          onSaved?.();
+          const r = await working('已儲存，正在檢查這個來源…', () => call('tracker.check', { id: saved.id }));
+          if (r) { toast(r.error ? '檢查失敗：' + r.error : `讀到 ${r.found} 個項目`, { error: !!r.error }); onSaved?.(); }
         } }, '儲存')));
   }, { wide: true });
 }
 
 export function initTracker() {
   listen('tracker', (m) => {
-    if (m.type === 'done' && m.summary?.newCount) {
-      toast(`有 ${m.summary.newCount} 個新集數`, { action: { label: '查看', run: () => router.go('tracker') } });
-      document.dispatchEvent(new CustomEvent('badge-refresh'));
+    if (m.type === 'start' || m.type === 'done') { checking = m.type === 'start'; showChecking(); }
+    if (m.type === 'done' && m.summary?.newCount) toast(`有 ${m.summary.newCount} 個新集數`, { action: { label: '查看', run: () => router.go('tracker') } });
+    if (m.type === 'download-start') downloading.add(m.id);
+    if (m.type === 'download-done' || m.type === 'download-failed') {
+      downloading.delete(m.id);
+      if (asked.delete(m.id)) { /* act() says how it went */ }
+      else if (m.type === 'download-done') toast('下載完成，已加入作品庫');
+      else toast('下載失敗：' + m.error, { error: true });
     }
-    if (m.type === 'download-done') toast('下載完成，已加入作品庫');
-    if (m.type === 'download-failed') toast('下載失敗：' + m.error, { error: true });
+    if (m.type === 'start') return;
+    if (router.current?.name === 'tracker') router.refresh(); // counts the badge too
+    else document.dispatchEvent(new CustomEvent('badge-refresh'));
   });
 }
