@@ -253,12 +253,9 @@ impl Shelf {
         if let Some((pm, pins, other)) = pair {
             let Book::Text(o) = &*other else { bail!("這不是小說") };
             let rows = self.rows(m, t, pm, o, pins);
-            // Rows that start in this chapter; translated lines without a partner go with what precedes them.
+            // Rows that start in this chapter.
             let mut out = vec![];
-            let mut last = 0;
-            for r in rows.iter() {
-                let at = if r.a.is_empty() { last } else { r.a.start };
-                last = if r.a.is_empty() { last } else { r.a.end - 1 };
+            for (at, r) in placed(&rows) {
                 if range.contains(&at) || (range.is_empty() && at == range.start) {
                     out.push(json!({ "a": side(t, r.a.clone()), "b": side(o, r.b.clone()) }));
                 }
@@ -282,6 +279,28 @@ impl Shelf {
         Ok(out)
     }
 
+    /// Search in the other version. `block` and `chapter` say where that is in `m`, `pair` which paragraph it is.
+    pub fn search_pair(&self, m: &Media, q: &str, limit: usize, (pm, pins): (&Media, &str)) -> Result<Vec<Value>> {
+        let (book, other) = (self.text(m)?, self.text(pm)?);
+        let (Book::Text(t), Book::Text(o)) = (&*book, &*other) else { bail!("這不是小說") };
+        let mut hits = o.search(q, limit);
+        if hits.is_empty() {
+            return Ok(hits);
+        }
+        let rows = self.rows(m, t, pm, o, pins);
+        let mut at = vec![0; o.blocks.len()];
+        for (n, r) in placed(&rows) {
+            at[r.b.clone()].fill(n);
+        }
+        for h in &mut hits {
+            let i = h["block"].as_u64().unwrap_or(0) as usize;
+            h["pair"] = json!(i);
+            h["block"] = json!(at[i]);
+            h["chapter"] = json!(t.chapter_of(at[i]));
+        }
+        Ok(hits)
+    }
+
     /// Bytes used by thumbnails and unpacked archives.
     pub fn cache_size(&self) -> u64 {
         walkdir::WalkDir::new(&self.cache).into_iter().flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
@@ -292,6 +311,17 @@ impl Shelf {
             let _ = std::fs::remove_dir_all(self.cache.join(d));
         }
     }
+}
+
+/// Rows with the paragraph of the main version they stand at; translated lines without a partner go with what
+/// precedes them.
+fn placed(rows: &[Row]) -> impl Iterator<Item = (usize, &Row)> {
+    let mut last = 0;
+    rows.iter().map(move |r| {
+        let at = if r.a.is_empty() { last } else { r.a.start };
+        last = if r.a.is_empty() { last } else { r.a.end - 1 };
+        (at, r)
+    })
 }
 
 /// What the library adds to an opened book.
@@ -312,6 +342,18 @@ pub fn dispatch(shelf: &Shelf, store: WithStore, method: &str, a: &Value) -> Opt
         let id: i64 = arg(a, k)?;
         ask(store, |s| s.get_media(id))
     };
+    // The other version named by `pairId`, with the pairs set by hand.
+    let pair = |m: &Media| -> Result<Option<(Media, String)>> {
+        if opt::<i64>(a, "pairId")?.is_none_or(|id| id == m.id) {
+            return Ok(None);
+        }
+        let p = media("pairId")?;
+        if p.episode_id != m.episode_id || p.episode_id.is_none() {
+            bail!("兩個檔案不是同一卷");
+        }
+        let pins = ask(store, |s| s.pins_between(m, &p))?;
+        Ok(Some((p, pins)))
+    };
     let r = || -> Result<Value> {
         match method {
             "read.open" => {
@@ -326,22 +368,19 @@ pub fn dispatch(shelf: &Shelf, store: WithStore, method: &str, a: &Value) -> Opt
             "read.chapter" => {
                 let m = media("mediaId")?;
                 let n: usize = arg(a, "chapter")?;
-                match opt::<i64>(a, "pairId")? {
-                    Some(id) if id != m.id => {
-                        let p = media("pairId")?;
-                        if p.episode_id != m.episode_id || p.episode_id.is_none() {
-                            bail!("兩個檔案不是同一卷");
-                        }
-                        let pins = ask(store, |s| s.pins_between(&m, &p))?;
-                        shelf.chapter(&m, n, Some((&p, &pins)), false)
-                    }
-                    _ => shelf.chapter(&m, n, None, opt::<bool>(a, "split")?.unwrap_or(false)),
+                match pair(&m)? {
+                    Some((p, pins)) => shelf.chapter(&m, n, Some((&p, &pins)), false),
+                    None => shelf.chapter(&m, n, None, opt::<bool>(a, "split")?.unwrap_or(false)),
                 }
             }
             "read.search" => {
                 let m = media("mediaId")?;
+                let q: String = arg(a, "q")?;
+                if let Some((p, pins)) = pair(&m)? {
+                    return v(shelf.search_pair(&m, &q, 200, (&p, &pins))?);
+                }
                 match &*shelf.text(&m)? {
-                    Book::Text(t) => v(t.search(&arg::<String>(a, "q")?, 200)),
+                    Book::Text(t) => v(t.search(&q, 200)),
                     _ => bail!("這不是小說"),
                 }
             }

@@ -135,7 +135,8 @@ body.reading #titlebar, body.reading #shell { visibility: hidden; }
 .rd-text { font-size: var(--size); line-height: var(--line); max-width: var(--width); margin: 0 auto; padding: 72px 28px 40px; overflow-wrap: anywhere; line-break: strict; }
 .rd-novel[data-bi="side"] .rd-text { max-width: calc(var(--width) * 1.85); }
 .rd-novel, .rd-novel :lang(zh-Hant) { --f: "Noto Serif TC", "Noto Serif CJK TC", "Source Han Serif TC", "PMingLiU", "MingLiU", "Songti TC", serif; }
-.rd-novel :lang(ja) { --f: "Yu Mincho", "YuMincho", "Hiragino Mincho ProN", "Noto Serif JP", "Noto Serif CJK JP", serif; }
+/* Without any Mincho a Japanese Gothic comes before `serif`, which may be a Chinese font with other shapes of the same characters. */
+.rd-novel :lang(ja) { --f: "Yu Mincho", "YuMincho", "Hiragino Mincho ProN", "Noto Serif JP", "Noto Serif CJK JP", "Source Han Serif JP", "Source Han Serif", "BIZ UDMincho", "BIZ UDPMincho", "MS PMincho", "MS Mincho", "Yu Gothic", "Meiryo", serif; }
 .rd-novel :lang(zh-Hans) { --f: "Noto Serif SC", "Noto Serif CJK SC", "SimSun", serif; }
 .rd-novel[data-font="sans"], .rd-novel[data-font="sans"] :lang(zh-Hant) { --f: "Microsoft JhengHei UI", "Noto Sans TC", "Noto Sans CJK TC", "PingFang TC", sans-serif; }
 .rd-novel[data-font="sans"] :lang(ja) { --f: "Yu Gothic UI", "Yu Gothic", "Meiryo", "Hiragino Sans", "Noto Sans JP", "Noto Sans CJK JP", sans-serif; }
@@ -168,9 +169,10 @@ body.reading #titlebar, body.reading #shell { visibility: hidden; }
 [data-bi="tap"] .rd-row:not(.open):not(.only-b) .b { display: none; }
 [data-bi="tap"] .rd-row:not(.only-a) .a { cursor: pointer; }
 [data-bi="tap"] .rd-row.open .b { padding-left: .9em; border-left: 2px solid var(--accent); margin-bottom: .8em; animation: fade-in .15s; }
-[data-bi="b"] .rd-row .a { display: none; }
+/* pictures belong to both languages: the original's stays where the translation has none */
+[data-bi="b"] .rd-row .a:not(:has(.pic)), [data-bi="b"] .rd-row:has(.b .pic) .a { display: none; }
 [data-bi="b"] .rd-row .b { color: inherit; }
-.rd-row .a > .pic + .pic, .rd-row:has(.a .pic) .b .pic { display: none; }
+.rd-row .a > .pic + .pic, .rd-novel:not([data-bi="b"]) .rd-row:has(.a .pic) .b .pic { display: none; }
 @media (hover: hover) { [data-bi="side"] .rd-row:hover .b { color: var(--ink); } }
 .pinning [data-i] { cursor: pointer; border-radius: 6px; }
 .pinning [data-i]:hover { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 55%, transparent); }

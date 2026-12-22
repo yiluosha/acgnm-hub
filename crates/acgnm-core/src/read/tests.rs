@@ -193,6 +193,11 @@ fn novel_versions_share_a_volume() {
     std::fs::rename(format!("{zh}.away"), zh).unwrap();
 
     assert_eq!(call("read.search", json!({ "mediaId": b, "q": "魔女" })).unwrap().as_array().unwrap().len(), 2);
+    // Words of the translation are found from the original, at the paragraph they stand next to.
+    assert!(call("read.search", json!({ "mediaId": a, "q": "我要當" })).unwrap().as_array().unwrap().is_empty());
+    let hits = call("read.search", json!({ "mediaId": a, "pairId": b, "q": "我要當" })).unwrap();
+    assert_eq!((hits.as_array().unwrap().len(), &hits[0]["block"], &hits[0]["pair"], &hits[0]["chapter"]), (2, &rows[2]["a"][0][0], &rows[2]["b"][0][0], &json!(0)));
+    assert_eq!(hits[1]["chapter"], 1);
     assert!(shelf.thumb(&v1.media[0], 0).unwrap().0.starts_with(&[0xff, 0xd8]));
     let txt: i64 = s.conn.query_row("SELECT m.id FROM media m WHERE uri LIKE '%.txt'", [], |r| r.get(0)).unwrap();
     assert!(call("read.chapter", json!({ "mediaId": a, "chapter": 0, "pairId": txt })).is_err(), "not the same volume");

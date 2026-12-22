@@ -75,14 +75,15 @@ export function novelView(host) {
     clear(art);
     const p = host.pair();
     if (d.rows) {
-      const [la, lb] = p ? [text.lang, p.lang] : [null, null];
+      // In a file with both languages, paragraphs on this side are Japanese even without kana.
+      const la = ([, b]) => (p ? text.lang : typeof b === 'string' || b.k === 'p' ? 'ja' : null), lb = p?.lang;
       for (const r of d.rows) {
-        const row = h('div.rd-row', h('div.a', r.a.map((x) => block(x, la, mediaId))), h('div.b', r.b.map((x) => block(x, lb, p?.id ?? mediaId))));
+        const row = h('div.rd-row', h('div.a', r.a.map((x) => block(x, la(x), mediaId))), h('div.b', r.b.map((x) => block(x, lb, p?.id ?? mediaId))));
         if (!r.a.length) row.classList.add('only-b');
         if (!r.b.length) row.classList.add('only-a');
         art.append(row);
       }
-    } else for (const b of d.blocks) art.append(block(b, text.lang, mediaId));
+    } else for (const b of d.blocks) art.append(block(b, text.mixed ? null : text.lang, mediaId));
     if (!art.firstChild) art.append(h('p.muted', '（這一段是空的）'));
     const next = chapters[k + 1];
     art.append(h('div.rd-tail', next
@@ -127,8 +128,11 @@ export function novelView(host) {
   function toBlock(i) {
     const els = marks();
     const el = els.find((e) => +e.dataset.i >= i) || els[els.length - 1];
-    if (!el) return toStart();
-    const row = (el.offsetParent ? el : el.closest('.rd-row')).getBoundingClientRect(), r = box();
+    if (el) toEl(el); else toStart();
+  }
+  const shown = (el) => (el.offsetParent ? el : el.closest('.rd-row'));
+  function toEl(el) {
+    const row = shown(el).getBoundingClientRect(), r = box();
     if (vertical()) root.scrollLeft += row.right - r.right + 36; else root.scrollTop += row.top - r.top - 36;
   }
   const max = () => (vertical() ? root.scrollWidth - root.clientWidth : root.scrollHeight - root.clientHeight);
@@ -211,11 +215,23 @@ export function novelView(host) {
       return null;
     },
     words: (i) => (art.querySelector(`.a [data-i="${i}"], .rd-text > [data-i="${i}"]`)?.textContent || '').trim().slice(0, 28),
-    goTo(i, flash = false) {
+    /** `other`: go to this paragraph of the other version, which stands next to `i`. */
+    goTo(i, flash = false, other = null) {
       i = Math.min(text.total - 1, Math.max(0, Math.round(i)));
       const k = chapterOf(i);
-      const mark = () => { if (!flash) return; const e = marks().find((x) => +x.dataset.i === i); if (e) { e.classList.add('found'); setTimeout(() => e.classList.remove('found'), 1600); } };
-      if (k === c && art.firstChild) { toBlock(i); report(); mark(); } else show(k, { at: i }).then(mark);
+      const mark = () => {
+        if (!flash) return;
+        let e = other != null ? art.querySelector(`.b [data-i="${other}"]`) : null;
+        // A file with both languages has one numbering for the two sides.
+        e ||= marks().find((x) => +x.dataset.i === i) || (host.pair() ? null : art.querySelector(`[data-i="${i}"]`));
+        if (!e) return;
+        if (root.dataset.bi === 'tap' && e.closest('.b')) e.closest('.rd-row').classList.add('open');
+        toEl(e);
+        e = shown(e);
+        e.classList.add('found');
+        setTimeout(() => e.classList.remove('found'), 1600);
+      };
+      if (k === c && art.firstChild) { toBlock(i); mark(); report(); } else show(k, { at: i }).then(mark);
     },
     openChapter: (k) => show(k),
     forward() {
@@ -234,8 +250,8 @@ export function novelView(host) {
     down(d) { if (vertical()) return d > 0 ? this.forward() : this.backward(); by(d * 90, false); },
     side(d) {
       if (vertical()) return d < 0 ? this.forward() : this.backward();
-      if (c + d < 0) return host.atStart();
-      if (c + d >= chapters.length) return host.atEnd();
+      // No chapter on that side: go through the rest of this one before saying it is over.
+      if (!chapters[c + d]) return d > 0 ? this.forward() : this.backward();
       show(c + d);
     },
     jump(d) { this.goTo(d < 0 ? 0 : text.total - 1); },
