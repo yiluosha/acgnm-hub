@@ -1,5 +1,5 @@
 // App shell: titlebar, sidebar, module registry, global shortcuts and events.
-import { h, clear, toast, toastErr } from './util.js';
+import { h, clear, toast, toastErr, inUse } from './util.js';
 import { call, listen, loadInfo, app, bus, inTauri } from './api.js';
 import { icon } from './icons.js';
 import { router } from './router.js';
@@ -113,8 +113,7 @@ function wireRemoteChanges() {
   listen('library-changed', () => {
     clearTimeout(t);
     t = setTimeout(() => {
-      const busy = player.isActive() || reader.isActive() || document.querySelector('#overlay-root > *') || /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName);
-      if (!busy && ['home', 'library', 'work', 'creator'].includes(router.current?.name)) router.refresh();
+      if (!inUse() && ['home', 'library', 'work', 'creator'].includes(router.current?.name)) router.refresh();
     }, 1500);
   });
 }

@@ -1,4 +1,4 @@
-import { h, clear, posterCard, cover, KIND, statusFor, isReading, fmtScore, debounce, toast, toastErr, promptBox, busy, working, loadError } from '../util.js';
+import { h, clear, posterCard, cover, KIND, statusFor, isReading, fmtScore, debounce, toast, toastErr, promptBox, busy, working, loadError, inUse } from '../util.js';
 import { call, app, setSetting, can } from '../api.js';
 import { icon } from '../icons.js';
 import { router } from '../router.js';
@@ -6,11 +6,12 @@ import { addFolderFlow, addLinkDialog, artWall, canBulk } from './shelf.js';
 
 const state = { kind: null, status: null, tags: [], doujin: null, favorite: false, sort: 'recent', query: '', view: 'grid' };
 
+let applied = null; // the visit whose tag is in the filter
 export async function renderLibrary(page, params = {}) {
   if (params.kind !== undefined) state.kind = params.kind;
-  if (params.tagId) { // followed a tag: everything that has it. Only once, a refresh keeps what was changed since.
+  if (params.tagId && params !== applied) { // followed a tag: everything that has it. Only once, a refresh keeps what was changed since.
+    applied = params;
     Object.assign(state, { tags: [params.tagId], status: null, doujin: null, favorite: false, query: '' });
-    delete params.tagId;
   }
   if (params.status !== undefined) state.status = params.status;
   if (params.doujin !== undefined) state.doujin = params.doujin;
@@ -111,13 +112,14 @@ async function newWork() {
 let scanning = null; // the scan that is running, whatever started it
 export async function rescan() {
   if (scanning) return void toast('正在掃描，完成後會通知你。');
+  const from = router.current?.name;
   scanning = working('正在掃描資料夾…', () => call('library.scan', { markNew: true }));
   const r = await scanning;
   scanning = null;
   if (!r) return;
   toast(`掃描完成（${(r.millis / 1000).toFixed(1)} 秒）：新增 ${r.added} 個檔案${r.newEpisodes.length ? `，其中 ${r.newEpisodes.length} 個是新的集數或卷` : ''}${r.missing ? `，${r.missing} 個檔案已不在原位置` : ''}${r.restored ? `，${r.restored} 個檔案回來了` : ''}${r.errors.length ? `；${r.errors.length} 個讀不出來` : ''}`);
   if (r.errors.length) toastErr(r.errors.slice(0, 3).join('\n'));
-  router.refresh();
+  if (router.current?.name === from || !inUse()) router.refresh();
 }
 /** Stays busy for the whole scan, also on a page opened after it began. */
 export function scanButton(tag, html) {

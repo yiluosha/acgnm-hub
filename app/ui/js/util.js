@@ -144,6 +144,10 @@ export function toast(msg, { error = false, action, timeout = 3600, busy = false
   if (timeout) setTimeout(close, timeout);
   return close;
 }
+/** The user is in the middle of something that a page refresh would interrupt or wipe. */
+export const inUse = () => ['player', 'reader'].some((id) => document.getElementById(id)?.hidden === false)
+  || !!document.querySelector('#overlay-root > *') || /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName);
+
 export const toastErr = (e) => toast(String(e?.message || e), { error: true, timeout: 6000 });
 
 // ── loading, working and error states ──
