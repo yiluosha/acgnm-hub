@@ -28,6 +28,8 @@ const COMMANDS = [
 export function openPalette() {
   let items = [];
   let focus = 0;
+  let shown = null; // the text the list belongs to
+  let enter = false; // Enter was pressed before the list for the text was there
   modal((close) => {
     const inp = h('input', { placeholder: '搜尋作品、創作者、tag，或輸入指令…' });
     const res = h('div.results');
@@ -51,32 +53,39 @@ export function openPalette() {
       if (!items.length) res.append(h('div.muted', { style: { padding: '16px' } }, '沒有結果'));
     };
     const highlight = () => [...res.querySelectorAll('.item')].forEach((n, i) => n.classList.toggle('focus', i === focus));
-    const search = debounce(async (q) => {
+    const show = (q, groups) => {
+      if (q !== inp.value || !box.isConnected) return; // typed on or closed meanwhile
       focus = 0;
+      shown = q;
+      render(groups);
+      if (enter) { enter = false; pick(0); }
+    };
+    const search = async (q) => {
       const cmds = COMMANDS.filter(([t]) => !q || t.toLowerCase().includes(q.toLowerCase())).map(([t, ic, run, kbd]) => ({ title: t, icon: ic, run, kbd }));
       if (/^(https?:\/\/|[a-zA-Z]:\\|\/)/.test(q.trim())) {
         cmds.unshift({ title: '開啟：' + q.trim(), icon: 'play', run: () => openUri(q.trim()) });
         if (siteOf(q)) cmds.unshift({ title: `存成 ${siteOf(q)} 連結`, icon: 'link', run: () => addLinkDialog({ url: q.trim() }) });
       }
-      if (!q.trim()) return render([['指令', cmds]]);
+      if (!q.trim()) return show(q, [['指令', cmds]]);
       try {
         const r = await call('search', { q });
-        render([
+        show(q, [
           ['作品', r.works.map((w) => ({ title: w.title, sub: [KIND[w.kind], w.year, w.titleNative].filter(Boolean).join(' · '), img: coverUrl(w.cover), icon: 'anime', run: () => router.go('work', { id: w.id }) }))],
           ['創作者', r.creators.map((c) => ({ title: c.name, sub: c.nameNative, icon: 'user', run: () => router.go('creator', { id: c.id }) }))],
           ['Tags', r.tags.map((t) => ({ title: '#' + t.name, sub: `${t.count} 部`, icon: 'tag', run: () => router.go('library', { tagId: t.id, kind: null }) }))],
           ['指令', cmds],
         ]);
-      } catch (e) { toastErr(e); }
-    }, 90);
-    inp.oninput = () => search(inp.value);
+      } catch (e) { enter = false; toastErr(e); }
+    };
+    const searchSoon = debounce(search, 90);
+    inp.oninput = () => { enter = false; searchSoon(inp.value); };
     inp.onkeydown = (e) => {
+      if (e.isComposing) return;
       if (e.key === 'ArrowDown') { focus = Math.min(items.length - 1, focus + 1); highlight(); e.preventDefault(); res.querySelector('.focus')?.scrollIntoView({ block: 'nearest' }); }
       if (e.key === 'ArrowUp') { focus = Math.max(0, focus - 1); highlight(); e.preventDefault(); res.querySelector('.focus')?.scrollIntoView({ block: 'nearest' }); }
-      if (e.key === 'Enter') pick(focus);
+      if (e.key === 'Enter') { if (shown === inp.value) pick(focus); else if (inp.value.trim()) { enter = true; search(inp.value); } }
     };
-    search('');
-    setTimeout(() => inp.focus(), 20);
+    setTimeout(() => { inp.focus(); search(inp.value); }, 20);
     return box;
   });
   // the palette replaces the modal box chrome
