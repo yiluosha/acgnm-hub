@@ -407,14 +407,15 @@ function quickComment(p = markPlace()) {
   const box = h('div.pl-quick-comment', ta, h('div.row', { style: { marginTop: '10px' } }, h('span.muted.grow', { style: { fontSize: '12px' } }, matchMedia('(hover:none)').matches ? '' : 'Ctrl+Enter 送出 · Esc 取消'),
     h('button.btn.sm.ghost', { onclick: () => box.remove() }, '取消'), h('button.btn.sm.primary', { onclick: () => send() }, '留言')));
   const send = async () => {
-    if (!ta.value.trim()) return;
+    if (ta.disabled || !ta.value.trim()) return;
+    ta.disabled = true; // Enter pressed twice is still one comment
     try {
       await call('comments.add', { type: c.targetType, id: c.targetId, body: ta.value.trim() });
       box.remove();
       osd('已留言');
       reloadMarks();
       if (R.side === 'comments') drawSide();
-    } catch (e) { toastErr(e); }
+    } catch (e) { ta.disabled = false; toastErr(e); }
   };
   ta.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); }
@@ -556,7 +557,7 @@ function toc(content) {
     if (!q.trim()) return;
     try {
       // What is on the screen: the original, the translation or both.
-      const mediaId = R.ctx.media.id, m = R.pair ? opt('bilingual') || 'side' : 'a';
+      const mediaId = R.ctx.media.id, m = R.pair && !R.view.alone?.() ? opt('bilingual') || 'side' : 'a';
       const found = await Promise.all([
         m !== 'b' ? call('read.search', { mediaId, q }) : [],
         m !== 'a' ? call('read.search', { mediaId, q, pairId: R.pair.id }).catch((e) => { toastErr(e); return []; }) : []]);

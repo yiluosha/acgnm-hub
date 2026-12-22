@@ -681,6 +681,8 @@ function quickComment() {
   const ta = h('textarea.textarea', { value: `@${fmtClock(t)} `, rows: 3 });
   const close = () => wrap.remove();
   const submit = async () => {
+    if (ta.disabled) return;
+    ta.disabled = true; // Enter pressed twice is still one comment
     try {
       await call('comments.add', { type: c.targetType, id: c.targetId, body: ta.value });
       const marks = await call('timeline.marks', { mediaId: c.media.id });
@@ -688,7 +690,7 @@ function quickComment() {
       S.reloadComments?.();
       osd('已留言');
       close();
-    } catch (e) { toastErr(e); }
+    } catch (e) { ta.disabled = false; toastErr(e); }
   };
   ta.onkeydown = (e) => {
     e.stopPropagation();

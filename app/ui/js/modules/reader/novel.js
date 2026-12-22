@@ -265,6 +265,7 @@ export function novelView(host) {
       toBlock(i);
     },
     forget: () => cache.clear(),
+    alone: () => alone,
   };
   return view;
 }

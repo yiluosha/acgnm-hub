@@ -462,7 +462,8 @@ function doSkip() {
 function ended() {
   save();
   const c = S.ctx, next = c?.nextMediaId;
-  const hide = () => { clearTimeout(S.nextTimer); clear(el.extra); };
+  const my = S.token; // the <video> is shared: another file seeks too when it opens
+  const hide = () => { if (my !== S.token) return; clearTimeout(S.nextTimer); clear(el.extra); };
   if (next && set('player.autoNext', false)) {
     const s = set('player.autoNextDelay', 5), bar = h('i');
     clear(el.extra).append(h('div.pl-card', h('div.k', '即將播放下一集'), h('div.ring', bar), h('div.row', h('button.btn.primary', { onclick: () => playMedia(next) }, '立即播放'), h('button.btn', { onclick: hide }, '取消'))));
@@ -565,10 +566,12 @@ function quickComment() {
   const ta = h('textarea.textarea', { value: `@${fmtClock(t)} `, rows: 3 });
   const done = () => { wrap.remove(); if (resume) play(); };
   const submit = async () => {
+    if (ta.disabled) return;
+    ta.disabled = true; // Enter pressed twice is still one comment
     try {
       await call('comments.add', { type: c.targetType, id: c.targetId, body: ta.value });
       refreshMarks(); S.reloadComments?.(); osd('已留言'); done();
-    } catch (e) { toastErr(e); }
+    } catch (e) { ta.disabled = false; toastErr(e); }
   };
   ta.onkeydown = (e) => { e.stopPropagation(); if (e.key === 'Escape') done(); if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) submit(); };
   const wrap = h('div.pl-quick-comment', h('div.muted', { style: { fontSize: '12px', marginBottom: '8px' } }, `在 ${fmtClock(t)} 留言，可以改成 @${fmtClock(t)}-${fmtClock(t + 30)} 標記一段`), ta,
