@@ -2,7 +2,7 @@
 // Same looks and data as the desktop player (resume, marks, comments, skipping intros), other engine.
 import { openBook } from './reader/index.js';
 import { h, clear, fmtTime, toast, toastErr, menu, rangeFill, fmtScore, modal } from '../util.js';
-import { call, bus, app, getJson, saveProgress } from '../api.js';
+import { call, bus, app, getJson, saveProgress, ping, Offline } from '../api.js';
 import { icon } from '../icons.js';
 import * as keys from '../shortcuts.js';
 import { rating, comments, fmtClock } from '../components.js';
@@ -294,24 +294,54 @@ function wireVideo() {
     clear(el.center);
     // Lost connection and unknown format look alike here: ask the laptop.
     const my = S.token;
-    const at = video.currentTime || S.startAt;
+    const lost = video.error?.code === 2, playing = !video.paused;
+    S.startAt = video.currentTime || S.startAt;
     try {
+      await ping();
+      if (my !== S.token) return;
+      if (lost && !S.retried) { S.retried = true; setTimeout(() => (S.retried = false), 8000); reload(playing); return; }
+      if (lost) return reconnect('連線不穩，重新連線中…', playing);
       const info = await getJson(`/media/${S.ctx.media.id}/info`);
       if (my !== S.token) return;
       S.info = info;
-      S.startAt = at;
-      if (video.error?.code === 2 && !S.retried) { S.retried = true; setTimeout(() => (S.retried = false), 8000); video.load(); play(); return; }
       const v = info.tracks.find((t) => t.kind === 'video');
       problem(`瀏覽器播不了這個檔案${v ? `（${v.label}）` : ''}。`, true);
     } catch (e) {
       if (my !== S.token) return;
-      S.startAt = at;
-      clear(el.problem).append(h('div.pl-problem', h('div.k', e.message), h('div.row', h('button.btn.primary', { onclick: () => { clear(el.problem); video.load(); play(); } }, '再試一次'))));
+      if (e instanceof Offline) return reconnect(e.message, playing);
+      clear(el.problem).append(h('div.pl-problem', h('div.k', e.message), h('div.row', h('button.btn.primary', { onclick: () => reload(true) }, '再試一次'))));
     }
   });
   document.addEventListener('visibilitychange', () => { if (document.hidden) save(true); });
   window.addEventListener('pagehide', () => save(true));
   document.addEventListener('fullscreenchange', () => { el.fsBtn.innerHTML = icon(document.fullscreenElement ? 'exitFullscreen' : 'fullscreen'); });
+}
+
+/** Load the same file again and go on where it stopped (S.startAt). */
+function reload(playing) {
+  const my = S.token;
+  clear(el.problem);
+  video.load();
+  if (playing) play();
+  // Lost before the file's details arrived: fetch them now.
+  if (!S.info) getJson(`/media/${S.ctx.media.id}/info`).then((info) => { if (my === S.token) { S.info = info; decor(); loadSubs(my, info); } }).catch(() => {});
+}
+/** The laptop went away: ask every few seconds, and go on by itself once it answers. */
+function reconnect(message, playing) {
+  const my = S.token;
+  let timer = 0;
+  const ask = async () => {
+    clearTimeout(timer);
+    const there = await ping().then(() => true, () => false);
+    if (my !== S.token || !box.isConnected) return;
+    if (there) return reload(playing);
+    clearTimeout(timer);
+    timer = setTimeout(ask, 3000);
+  };
+  const box = h('div.pl-problem', h('div.k', message), h('div.row', h('span.spinner'), h('span.grow', '連上之後會自動繼續。'), h('button.btn', { onclick: ask }, '現在就試')));
+  clear(el.problem).append(box);
+  timer = setTimeout(ask, 3000);
+  wake(true);
 }
 
 function mediaSession() {
