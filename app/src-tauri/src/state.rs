@@ -58,7 +58,9 @@ impl AppState {
             data_dir: data_dir.clone(),
         };
         let db_path = data_dir.join("library.db");
-        let store = Arc::new(Mutex::new(Store::new(db::open(&db_path)?)));
+        let mut store = Store::new(db::open(&db_path)?);
+        store.covers_dir = Some(paths.covers_dir.clone());
+        let store = Arc::new(Mutex::new(store));
         let shelf = Arc::new(Shelf::new(data_dir.join("cache")));
         let share = acgnm_share::Share::new(Arc::new(crate::share::AppHost::new(app, &paths, shelf.clone())), store.clone(), db_path);
         let providers = Providers::new(Tools::discover(bin_dir.as_deref()), &plugin_dirs);

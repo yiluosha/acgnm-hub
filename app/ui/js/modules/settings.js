@@ -43,7 +43,7 @@ export async function renderSettings(page, params = {}) {
         h('button.btn.sm', { onclick: () => call('system.openPath', { path: f.path }) }, '開啟'),
         h('button.btn.sm.danger', { onclick: async () => { if (await confirmBox('從作品庫移除這個資料夾？', '不會刪除任何檔案，也不會刪除已建立的作品。', { ok: '移除' })) { await call('read.removeFolder', { path: f.path }); router.refresh(); } } }, '移除')))),
       row((s['reader.folders'] || []).length ? '再加一個資料夾' : '還沒有資料夾', '漫畫壓縮檔或圖片資料夾、epub 與 txt 小說、插畫圖檔。', h('button.btn.primary.sm', { onclick: () => addFolderFlow('comic'), html: icon('folder') + '加入資料夾' })),
-      row('找回移除過的項目', '從作品庫移除的漫畫、小說和插畫，掃描時不會再加回來。按這裡讓它們在下次掃描時回來。', h('button.btn.sm', { onclick: async () => { try { const n = await call('media.unhide'); toast(n ? `有 ${n} 個檔案會在下次掃描時回來` : '沒有移除過的項目'); } catch (e) { toastErr(e); } } }, '找回')),
+      row('找回移除過的項目', '從作品庫移除的影片、漫畫、小說和插畫，掃描時不會再加回來。按這裡讓它們在下次掃描時回來。', h('button.btn.sm', { onclick: async () => { try { const n = await call('media.unhide'); toast(n ? `有 ${n} 個檔案會在下次掃描時回來` : '沒有移除過的項目'); } catch (e) { toastErr(e); } } }, '找回')),
     ), group('整理方式',
       row('新作品的觀看狀態', '掃描到新作品時先放在哪裡。「待整理」是還沒決定要不要看的收件匣。', select('library.newWorkStatus', Object.entries(STATUS))),
       row('自動清除找不到的檔案', '影片檔被刪除時：關閉（預設）只標成「檔案已刪除」，作品、評分、留言、看過紀錄都保留；開啟則在掃描時順便清掉沒看過也沒評分留言的那些集數。看過、評分過或留言過的集數一律保留。', toggle('library.autoCleanMissing')),

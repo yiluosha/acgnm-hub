@@ -162,6 +162,48 @@ fn watched_is_not_undone_by_an_older_partial_view() {
 }
 
 #[test]
+fn watched_without_a_source_travels_and_older_devices_do_not_mind() {
+    let (a, b) = (store(), store());
+    let (_, e, _) = sample(&a);
+    let e2 = a.add_episode(a.get_episode(e).unwrap().season_id, Some(2.0), "", "main").unwrap().id;
+    sync(&a, &b);
+    a.set_watched("episode", e2, true).unwrap();
+    sync(&a, &b);
+    let eb: i64 = b.conn.query_row("SELECT id FROM episodes WHERE number=2", [], |r| r.get(0)).unwrap();
+    assert!(b.get_episode(eb).unwrap().watched);
+    tick();
+    b.set_watched("episode", eb, false).unwrap();
+    sync(&a, &b);
+    assert!(!a.get_episode(e2).unwrap().watched);
+    let mut batch = a.sync_export(0).unwrap();
+    batch.rows.iter_mut().for_each(|r| drop(r.f.remove("watched")));
+    let c = store();
+    c.sync_apply(&batch).unwrap();
+    assert_eq!(c.conn.query_row("SELECT count(*) FROM episodes", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+}
+
+#[test]
+fn upgrade_from_v6_adds_watched_and_logs_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    db::create_old(&path, 6)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER sync_upd_episodes AFTER UPDATE ON episodes BEGIN SELECT 1; END;
+             INSERT INTO works (id, uid, title, created_at, updated_at) VALUES (1, 'aa', 'A', 1, 1);
+             INSERT INTO seasons (id, uid, work_id) VALUES (1, 'bb', 1);
+             INSERT INTO episodes (id, uid, season_id, number, created_at) VALUES (1, 'cc', 1, 1, 1);
+             UPDATE sync_state SET triggers=2;",
+        )
+        .unwrap();
+    let s = Store::new(db::open(&path).unwrap());
+    assert!(dir.path().join("library-backup-v6.db").exists());
+    assert!(!s.get_episode(1).unwrap().watched);
+    s.set_watched("episode", 1, true).unwrap();
+    assert_eq!(s.conn.query_row("SELECT count(*) FROM sync_log WHERE tbl='episodes' AND key='cc' AND field='watched'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+}
+
+#[test]
 fn deletions_travel_and_later_edits_bring_back() {
     let (a, b) = (store(), store());
     let (w, e, _) = sample(&a);
@@ -194,6 +236,31 @@ fn deletions_travel_and_later_edits_bring_back() {
 }
 
 #[test]
+fn deleting_on_one_device_keeps_the_others_files_away() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("Frieren - 02.mkv"), b"x").unwrap();
+    for order in [true, false] {
+        let (a, b) = (store(), store());
+        let (w, _, m) = sample(&a);
+        sync(&a, &b);
+        // B files something of its own there, which A hasn't heard of when it deletes the work.
+        let scan = || crate::scan::scan_folders(&b, &[dir.path().to_path_buf()], true).unwrap().added;
+        b.add_work_key(id(&b, "葬送的芙莉蓮"), "Frieren").unwrap();
+        assert_eq!(scan(), 1);
+        tick();
+        a.delete_work(w).unwrap();
+        if order { sync(&a, &b) } else { sync(&b, &a) };
+        assert!(b.list_works(&WorkFilter::default()).unwrap().is_empty());
+        assert_eq!(scan(), 0);
+        assert_eq!(dump(&a), dump(&b));
+        // Taken back on the device that has the file.
+        a.get_or_create_media("local", &a.get_media(m).unwrap().uri, "").unwrap();
+        sync(&a, &b);
+        assert_eq!(dump(&a), dump(&b));
+    }
+}
+
+#[test]
 fn moving_seasons_then_deleting_the_old_work_keeps_them() {
     let (a, b) = (store(), store());
     let (w, _, _) = sample(&a);
@@ -203,6 +270,27 @@ fn moving_seasons_then_deleting_the_old_work_keeps_them() {
     sync(&a, &b);
     let d = b.work_detail(id(&b, "正確的作品")).unwrap();
     assert_eq!(d.seasons[0].episodes.len(), 1);
+    assert_eq!(dump(&a), dump(&b));
+}
+
+#[test]
+fn folding_equal_episodes_travels() {
+    let (a, b) = (store(), store());
+    let (w, e, m) = sample(&a);
+    let into = a.create_work("anime", "正確的作品").unwrap().id;
+    let se = a.add_season(into, Some(1), "", "tv").unwrap().id;
+    let keep = a.add_episode(se, Some(1.0), "", "main").unwrap().id;
+    a.set_rating("episode", e, Some(8.0)).unwrap();
+    a.add_comment("episode", e, "好", None).unwrap();
+    a.set_watched("media", m, true).unwrap();
+    sync(&a, &b);
+    a.merge_works(into, w).unwrap();
+    assert_eq!(a.get_media(m).unwrap().episode_id, Some(keep));
+    sync(&a, &b);
+    let d = b.work_detail(id(&b, "正確的作品")).unwrap();
+    let ev = &d.seasons[0].episodes[0];
+    assert_eq!((d.seasons.len(), d.seasons[0].episodes.len(), ev.media.len(), ev.score, ev.comment_count), (1, 1, 1, Some(8.0), 1));
+    assert!(ev.progress.as_ref().unwrap().finished);
     assert_eq!(dump(&a), dump(&b));
 }
 

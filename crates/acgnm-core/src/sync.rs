@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 /// Bump when the trigger text below changes; triggers are recreated on the next start.
-const TRIGGERS_VERSION: i64 = 2;
+const TRIGGERS_VERSION: i64 = 3;
 /// A device whose clock is further ahead than this is refused, or its edits would win for years.
 const MAX_AHEAD_MS: i64 = 24 * 3600 * 1000;
 
@@ -153,6 +153,7 @@ static TABLES: &[Table] = &[
             f("title", &["title"], &["{r}.title"]),
             f("kind", &["kind"], &["{r}.kind"]),
             f("is_new", &["is_new"], &["{r}.is_new"]),
+            fd("watched", &["watched"], &["{r}.watched"], "{r}.watched=0"),
             f("created_at", &["created_at"], &["{r}.created_at"]),
         ],
     },
@@ -506,6 +507,7 @@ impl Store {
         if newest > now() * 1000 + MAX_AHEAD_MS {
             bail!("另一台裝置的時間比這台快超過一天，請先校正兩台裝置的時間再同步");
         }
+        let covers = self.cover_files()?;
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("UPDATE sync_state SET applying=1, clock=max(clock, ?1)", [newest])?;
         let me = self.sync_device()?;
@@ -529,6 +531,9 @@ impl Store {
         }
         tx.execute("UPDATE sync_state SET applying=0", [])?;
         tx.commit()?;
+        for c in covers.difference(&self.cover_files()?) {
+            self.drop_cover(c);
+        }
         Ok(rep)
     }
 
@@ -892,6 +897,7 @@ impl Store {
                 return Ok(());
             }
             if let Some((wh, args)) = self.locate(t.name, &key)? {
+                self.hide_files(t.name, &key, &r.c)?;
                 self.conn.execute(&format!("DELETE FROM {} AS x WHERE {wh}", t.name), rusqlite::params_from_iter(args))?;
                 rep.deleted += 1;
             }
@@ -899,6 +905,30 @@ impl Store {
         let seq = self.bump_seq()?;
         self.conn.execute("DELETE FROM sync_log WHERE tbl=?1 AND key=?2", [t.name, &key])?;
         self.write_log(t.name, &key, "", &r.c, seq, true, 0)
+    }
+
+    /// Files this device has below something deleted elsewhere, which that device may not know about: like
+    /// after deleting it here, a scan must not bring them back. With the deletion's clock, so all agree.
+    fn hide_files(&self, t: &str, uid: &str, c: &Clock) -> Result<()> {
+        let below = match t {
+            "works" => "e.season_id IN (SELECT s.id FROM seasons s JOIN works w ON w.id=s.work_id WHERE w.uid=?1)",
+            "seasons" => "e.season_id=(SELECT id FROM seasons WHERE uid=?1)",
+            "episodes" => "e.uid=?1",
+            _ => return Ok(()),
+        };
+        let media: Vec<String> = {
+            let mut st = self.conn.prepare(&format!("SELECT uid FROM media WHERE hidden=0 AND episode_id IN (SELECT e.id FROM episodes e WHERE {below})"))?;
+            let rows = st.query_map([uid], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for m in media {
+            if self.sync_log("media", &m)?.unwrap_or_default().of("hidden", true) < *c {
+                self.conn.execute("UPDATE media SET hidden=1 WHERE uid=?1", [&m])?;
+                let seq = self.bump_seq()?;
+                self.write_log("media", &m, "hidden", c, seq, false, 0)?;
+            }
+        }
+        Ok(())
     }
 
     // ── the same thing created on two devices ──

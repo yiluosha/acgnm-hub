@@ -9,6 +9,7 @@ import { subscriptionDialog } from './tracker.js';
 import { addLinkDialog, siteOf } from './shelf.js';
 
 let currentSeason = new Map(); // workId -> season index
+const NOT_BACK = '之後掃描也不會再加回來；要找回來，用設定 → 作品庫 →「找回移除過的項目」。';
 
 export async function renderWork(page, { id }) {
   const d = await call('works.get', { id });
@@ -230,8 +231,10 @@ function episodeRow(e, s, d) {
   const pages = e.media.filter((m) => m.source === 'web');
   const langs = fmt === 'text' ? [...new Set(e.media.map((m) => ({ ja: '日文', zh: '中文', 'zh-Hant': '繁中', 'zh-Hans': '簡中', en: '英文' })[m.lang]).filter(Boolean))] : [];
   const no = main ? (e.number ?? '•') : (e.kind.toUpperCase() + (e.number ?? ''));
+  // Of several equal sources, the one that was begun.
+  const media = (p && !watched && e.media.find((m) => m.id === p.mediaId && !m.missing && m.source === e.media[0].source)) || e.media[0];
   const row = h('div.ep' + (watched ? '.watched' : '') + (missing ? '.missing' : ''), {
-    onclick: () => (e.media.length && !missing ? playMedia(e.media[0].id) : can('episodes.addSource') ? addSource(e, d.work.kind) : toast(missing ? '筆電上的檔案已經刪除了' : reading ? '這裡還沒有檔案' : '這一集還沒有片源')),
+    onclick: () => (e.media.length && !missing ? playMedia(media.id) : can('episodes.addSource') ? addSource(e, d.work.kind) : toast(missing ? '筆電上的檔案已經刪除了' : reading ? '這裡還沒有檔案' : '這一集還沒有片源')),
     oncontextmenu: (ev) => { ev.preventDefault(); epMenu(ev, e, s, d); },
   },
     h('div.no', no),
@@ -253,7 +256,7 @@ function episodeRow(e, s, d) {
     h('div.right',
       e.score != null ? h('span.num', { style: { fontWeight: 700, color: 'var(--text-2)' } }, fmtScore(e.score)) : null,
       h('button.icon-btn.sm', { title: '評分與留言', html: icon('comment'), onclick: (ev) => { ev.stopPropagation(); episodeDialog(e, s, d); } }),
-      h('button.check', { title: watched ? '標記為未看' : '標記看過', html: icon('check'), onclick: async (ev) => { ev.stopPropagation(); await call('watched.set', { type: 'episode', id: e.id, watched: !watched }); router.refresh(); } }),
+      h('button.check', { title: watched ? '標記為未看' : '標記看過', html: icon('check'), onclick: async (ev) => { ev.stopPropagation(); try { await call('watched.set', { type: 'episode', id: e.id, watched: !watched }); router.refresh(); } catch (er) { toastErr(er); } } }),
     ),
   );
   return row;
@@ -270,7 +273,7 @@ function epMenu(ev, e, s, d) {
     '-',
     ...e.media.map((m) => ({ text: `${m.source === 'local' ? '在資料夾中顯示' : '開啟網址'}：${m.title || m.uri}`.slice(0, 60), icon: m.source === 'local' ? 'folder' : 'globe', run: () => m.source === 'local' ? call('system.reveal', { path: m.uri }) : call('system.openUrl', { url: m.uri }) })),
     e.media.length ? '-' : null,
-    { text: isReading(d.work.kind) ? '移除這一項' : '刪除這一集', icon: 'trash', danger: true, run: async () => { if (await confirmBox(isReading(d.work.kind) ? '移除這一項？' : '刪除這一集？', '只刪除作品庫裡的紀錄，不會刪除檔案。', { danger: true, ok: '刪除' })) { await call('episodes.delete', { id: e.id }); router.refresh(); } } },
+    { text: isReading(d.work.kind) ? '移除這一項' : '刪除這一集', icon: 'trash', danger: true, run: async () => { if (await confirmBox(isReading(d.work.kind) ? '移除這一項？' : '刪除這一集？', '只刪除作品庫裡的紀錄，不會刪除檔案。' + NOT_BACK, { danger: true, ok: '刪除' })) { await call('episodes.delete', { id: e.id }); router.refresh(); } } },
     ]),
   ]);
 }
@@ -369,7 +372,7 @@ function seasonMenu(anchor, sv, d) {
     } },
     { text: '編輯這一季', icon: 'edit', run: () => editSeason(s) },
     '-',
-    { text: '刪除這一季', icon: 'trash', danger: true, run: async () => { if (await confirmBox('刪除這一季？', '集數紀錄會一起刪除，影片檔不受影響。', { danger: true, ok: '刪除' })) { await call('seasons.delete', { id: s.id }); router.refresh(); } } },
+    { text: '刪除這一季', icon: 'trash', danger: true, run: async () => { if (await confirmBox('刪除這一季？', '集數紀錄會一起刪除，檔案不受影響。' + NOT_BACK, { danger: true, ok: '刪除' })) { await call('seasons.delete', { id: s.id }); router.refresh(); } } },
     ]),
   ]);
 }
@@ -420,11 +423,11 @@ function workMenu(anchor, w, d) {
     { text: w.doujin ? '同人原作…' : '標記為同人作品…', icon: 'doujin', run: () => doujinDialog(w, d) },
     { text: '設定世界觀', icon: 'universe', run: () => universeDialog(w, d) },
     '-',
-    { text: '把另一部作品合併進來…', icon: 'merge', run: () => modal(workPicker({ exclude: w.id, title: `合併到「${w.title}」`, extra: h('div.muted', { style: { marginBottom: '10px' } }, '選中的作品的季、集數、tag、留言會移到這裡，然後刪除那一筆。'), onPick: async (o) => {
+    { text: '把另一部作品合併進來…', icon: 'merge', run: () => modal(workPicker({ exclude: w.id, title: `合併到「${w.title}」`, extra: h('div.muted', { style: { marginBottom: '10px' } }, '選中的作品的季、集數、tag、留言會移到這裡，然後刪除那一筆。相同的季和集數會合成一個，片源和看過紀錄都保留。'), onPick: async (o) => {
       if (await confirmBox(`把「${o.title}」合併到「${w.title}」？`, null, { ok: '合併' })) { await call('works.merge', { into: w.id, from: o.id }); router.refresh(); }
     } }), { wide: true }) },
     { text: '刪除作品', icon: 'trash', danger: true, run: async () => {
-      if (await confirmBox(`刪除「${w.title}」？`, '作品庫裡的紀錄、評分和留言會刪除；檔案不會刪除。', { danger: true, ok: '刪除' })) { await call('works.delete', { id: w.id }); router.back(); }
+      if (await confirmBox(`刪除「${w.title}」？`, '作品庫裡的紀錄、評分和留言會刪除；檔案不會刪除。' + NOT_BACK, { danger: true, ok: '刪除' })) { await call('works.delete', { id: w.id }); router.back(); }
     } },
     ]),
   ]);

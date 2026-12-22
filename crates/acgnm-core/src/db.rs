@@ -282,10 +282,12 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX bookmarks_media ON bookmarks(media_id, position);
     "#,
+    // 7: watched by hand while there was no source, so no media whose progress could say it
+    "ALTER TABLE episodes ADD COLUMN watched INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// A library older than this is copied before it is upgraded, so the user can go back to the previous app.
-const BACKUP_BEFORE: i64 = 6;
+const BACKUP_BEFORE: i64 = 7;
 
 pub fn open(path: &Path) -> Result<Connection> {
     if let Some(dir) = path.parent() {
@@ -343,7 +345,17 @@ fn init(conn: &Connection) -> Result<()> {
             tx.commit()?;
         }
     }
-    crate::sync::prepare(conn)
+    crate::sync::prepare(conn)?;
+    // Up to 0.1.0 comments and ratings stayed on a loose file when it was filed, where nothing shows them.
+    // After `prepare`, so the change is logged for sync. Finds nothing once done.
+    conn.execute_batch(
+        "INSERT OR IGNORE INTO ratings (target_type, target_id, score, updated_at)
+           SELECT 'episode', m.episode_id, r.score, r.updated_at FROM ratings r JOIN media m ON r.target_type='media' AND m.id=r.target_id WHERE m.episode_id IS NOT NULL;
+         DELETE FROM ratings WHERE target_type='media' AND target_id IN (SELECT id FROM media WHERE episode_id IS NOT NULL);
+         UPDATE comments SET target_type='episode', target_id=(SELECT m.episode_id FROM media m WHERE m.id=comments.target_id)
+           WHERE target_type='media' AND target_id IN (SELECT id FROM media WHERE episode_id IS NOT NULL);",
+    )?;
+    Ok(())
 }
 
 pub fn now() -> i64 {

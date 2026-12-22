@@ -179,3 +179,273 @@ fn auto_watch_status() {
     s.save_progress(m1, 10.0, Some(1440.0)).unwrap();
     assert_eq!(s.get_work(w.id).unwrap().watch_status, "plan");
 }
+
+#[test]
+fn null_clears_a_field_and_absent_keeps_it() {
+    use serde_json::json;
+    let s = store();
+    let w = s.create_work("anime", "A").unwrap();
+    let se = s.add_season(w.id, Some(1), "", "tv").unwrap();
+    let call = |m: &str, a| crate::api::dispatch(&s, m, &a).unwrap().unwrap();
+    let u = s.create_universe("U").unwrap();
+    call("works.update", json!({ "id": w.id, "patch": { "year": 2020, "universeId": u.id } }));
+    let r = call("works.update", json!({ "id": w.id, "patch": { "favorite": true } }));
+    assert_eq!((r["year"].as_i64(), r["universeId"].as_i64()), (Some(2020), Some(u.id)));
+    let r = call("works.update", json!({ "id": w.id, "patch": { "year": null, "universeId": null } }));
+    assert!(r["year"].is_null() && r["universeId"].is_null(), "{r}");
+
+    call("seasons.update", json!({ "id": se.id, "patch": { "year": 2021, "skipIntroStart": 1.5, "skipIntroEnd": 90, "skipOutroStart": 1300 } }));
+    let r = call("seasons.update", json!({ "id": se.id, "patch": { "title": "x" } }));
+    assert_eq!((r["year"].as_i64(), r["skipIntroEnd"].as_f64()), (Some(2021), Some(90.0)));
+    call("seasons.update", json!({ "id": se.id, "patch": { "year": null, "skipIntroStart": null, "skipIntroEnd": null, "skipOutroStart": null } }));
+    let x = s.get_season(se.id).unwrap();
+    assert_eq!((x.year, x.skip_intro_start, x.skip_intro_end, x.skip_outro_start), (None, None, None, None));
+}
+
+#[test]
+fn searching_a_symbol_finds_only_titles_with_it() {
+    let s = store();
+    s.create_work("anime", "Lucky★Star").unwrap();
+    s.create_work("anime", "Frieren").unwrap();
+    s.create_work("anime", "100% \\o/").unwrap();
+    s.find_or_create_creator("MADHOUSE", "studio").unwrap();
+    let q = |q: &str| {
+        let r = s.search(q).unwrap();
+        (r.works.into_iter().map(|w| w.title).collect::<Vec<_>>(), r.creators.len())
+    };
+    assert_eq!(q("★"), (vec!["Lucky★Star".to_string()], 0));
+    assert_eq!(q("!!!"), (vec![], 0));
+    assert_eq!(q("%"), (vec!["100% \\o/".to_string()], 0));
+    assert_eq!(q("_"), (vec![], 0));
+    assert_eq!(q("\\"), (vec!["100% \\o/".to_string()], 0));
+    assert_eq!(q("lucky star").0, ["Lucky★Star"], "without the symbol it is still found");
+}
+
+/// A season with episodes 1..=n, one local file each. Returns (work, season, episodes, media).
+fn series(s: &Store, title: &str, n: i64) -> (i64, i64, Vec<i64>, Vec<i64>) {
+    let w = s.create_work("anime", title).unwrap().id;
+    let se = s.add_season(w, Some(1), "", "tv").unwrap().id;
+    let (mut eps, mut media) = (vec![], vec![]);
+    for i in 1..=n {
+        let e = s.add_episode(se, Some(i as f64), "", "main").unwrap().id;
+        let m = s.get_or_create_media("local", &format!("/{title}/{i}.mkv"), "").unwrap().id;
+        s.attach_media(m, Some(e)).unwrap();
+        eps.push(e);
+        media.push(m);
+    }
+    (w, se, eps, media)
+}
+
+#[test]
+fn a_finished_special_does_not_end_the_series() {
+    let s = store();
+    let (w, _, eps, m) = series(&s, "Show", 3);
+    let sp = s.add_season(w, Some(0), "", "special").unwrap().id;
+    let ova = s.add_episode(sp, Some(1.0), "", "ova").unwrap().id;
+    let mo = s.get_or_create_media("local", "/Show/ova.mkv", "").unwrap().id;
+    s.attach_media(mo, Some(ova)).unwrap();
+    s.set_watched("episode", eps[0], true).unwrap();
+    s.set_watched("episode", ova, true).unwrap();
+    assert_eq!(s.next_up(w).unwrap(), Some(m[1]));
+    assert_eq!(s.continue_watching(5).unwrap()[0].media_id, m[1]);
+}
+
+#[test]
+fn deleted_files_are_never_offered() {
+    let s = store();
+    let (w, _, eps, m) = series(&s, "Show", 4);
+    s.set_watched("episode", eps[0], true).unwrap();
+    s.conn.execute("UPDATE media SET missing=1 WHERE id=?1", [m[1]]).unwrap();
+    assert_eq!(s.next_up(w).unwrap(), Some(m[2]));
+    assert_eq!(s.play_context(m[0]).unwrap().next_media_id, Some(m[2]));
+    assert_eq!(s.play_context(m[2]).unwrap().prev_media_id, Some(m[0]));
+    assert_eq!(s.play_context(m[1]).unwrap().next_media_id, Some(m[2]), "also from the deleted one itself");
+    // Half watched, then deleted.
+    s.save_progress(m[1], 600.0, Some(1440.0)).unwrap();
+    assert_eq!(s.next_up(w).unwrap(), Some(m[2]));
+    assert_eq!(s.continue_watching(5).unwrap()[0].media_id, m[2]);
+    // Another source of the same episode will do.
+    let web = s.get_or_create_media("url", "https://x/2", "").unwrap().id;
+    s.attach_media(web, Some(eps[1])).unwrap();
+    assert_eq!(s.next_up(w).unwrap(), Some(web));
+    // A loose file that is gone.
+    let loose = s.get_or_create_media("local", "/loose.mkv", "").unwrap().id;
+    s.save_progress(loose, 600.0, Some(1440.0)).unwrap();
+    s.conn.execute("UPDATE media SET missing=1 WHERE id=?1", [loose]).unwrap();
+    assert!(s.continue_watching(5).unwrap().iter().all(|c| c.media_id != loose));
+}
+
+#[test]
+fn feedback_on_a_loose_video_follows_it_into_the_library() {
+    let s = store();
+    let (w, se, _, _) = series(&s, "Show", 1);
+    let m = s.get_or_create_media("local", "/Show/2.mkv", "").unwrap().id;
+    s.set_rating("media", m, Some(8.0)).unwrap();
+    s.add_comment("media", m, "好 @01:00", None).unwrap();
+    let e = s.add_episode(se, Some(2.0), "", "main").unwrap().id;
+    s.attach_media(m, Some(e)).unwrap();
+    let c = s.play_context(m).unwrap();
+    assert_eq!((c.score, c.marks.len()), (Some(8.0), 1));
+    assert_eq!(s.list_comments("episode", e, false).unwrap().len(), 1);
+    assert_eq!(s.comment_count("media", m).unwrap(), 0);
+    assert_eq!(s.get_rating("media", m).unwrap(), None);
+    s.conn.execute("UPDATE media SET missing=1", []).unwrap();
+    assert_eq!(s.clean_missing(Some(w)).unwrap(), (1, 1), "only the episode nobody touched");
+    assert_eq!(s.list_comments("episode", e, false).unwrap().len(), 1);
+}
+
+#[test]
+fn feedback_an_older_version_left_on_filed_media_is_moved_on_open() {
+    let t = tempfile::tempdir().unwrap();
+    let path = t.path().join("library.db");
+    let (w, e) = {
+        let s = Store::new(db::open(&path).unwrap());
+        let (w, _, eps, m) = series(&s, "Show", 1);
+        s.set_rating("media", m[0], Some(7.0)).unwrap();
+        s.add_comment("media", m[0], "舊的", None).unwrap();
+        s.conn.execute("UPDATE media SET missing=1", []).unwrap();
+        assert_eq!(s.clean_missing(Some(w)).unwrap(), (0, 0));
+        (w, eps[0])
+    };
+    let s = Store::new(db::open(&path).unwrap());
+    assert_eq!(s.get_rating("episode", e).unwrap(), Some(7.0));
+    assert_eq!(s.list_comments("episode", e, false).unwrap().len(), 1);
+    assert_eq!(s.work_detail(w).unwrap().seasons[0].episodes[0].score, Some(7.0));
+}
+
+#[test]
+fn episodes_without_a_source_can_be_watched() {
+    let s = store();
+    let w = s.create_work("anime", "A").unwrap().id;
+    let se = s.add_season(w, Some(1), "", "tv").unwrap().id;
+    let e = s.add_episode(se, Some(1.0), "", "main").unwrap().id;
+    let e2 = s.add_episode(se, Some(2.0), "", "main").unwrap().id;
+    let seen = |i: usize| s.work_detail(w).unwrap().seasons[0].episodes[i].progress.as_ref().is_some_and(|p| p.finished);
+    let status = || s.get_work(w).unwrap().watch_status;
+    s.set_watched("episode", e, true).unwrap();
+    assert!(seen(0) && !seen(1));
+    assert_eq!((status().as_str(), s.summaries(&[w]).unwrap()[0].watched_count), ("watching", 1));
+    s.set_watched("season", se, true).unwrap();
+    assert_eq!((status().as_str(), s.summaries(&[w]).unwrap()[0].watched_count), ("completed", 2));
+    // A source added later: still watched, also after a look inside, and kept when its file goes.
+    let m = s.get_or_create_media("local", "/a/1.mkv", "").unwrap().id;
+    s.attach_media(m, Some(e)).unwrap();
+    s.conn.execute("UPDATE media SET missing=1", []).unwrap();
+    assert_eq!(s.clean_missing(None).unwrap(), (0, 0));
+    s.conn.execute("UPDATE media SET missing=0", []).unwrap();
+    s.save_progress(m, 60.0, Some(1440.0)).unwrap();
+    assert!(seen(0));
+    s.set_watched("episode", e, false).unwrap();
+    s.set_watched("episode", e2, false).unwrap();
+    assert!(!seen(0) && !seen(1));
+}
+
+#[test]
+fn merging_folds_equal_seasons_and_episodes() {
+    let s = store();
+    let (a, sa, ea, ma) = series(&s, "Frieren", 2);
+    let (b, sb, eb, mb) = series(&s, "葬送", 3);
+    s.set_watched("episode", eb[0], true).unwrap();
+    s.save_progress(mb[1], 300.0, Some(1440.0)).unwrap();
+    s.set_rating("episode", ea[0], Some(9.0)).unwrap();
+    s.set_rating("episode", eb[0], Some(5.0)).unwrap();
+    s.set_rating("episode", eb[1], Some(6.0)).unwrap();
+    s.set_rating("season", sb, Some(7.0)).unwrap();
+    s.add_comment("episode", eb[1], "二", None).unwrap();
+    s.add_comment("season", sb, "季", None).unwrap();
+    s.update_season(sb, &SeasonPatch { skip_intro_end: Some(Some(90.0)), year: Some(Some(2023)), ..Default::default() }).unwrap();
+    s.conn.execute("INSERT INTO subscriptions (work_id, season_id, provider, url, created_at) VALUES (?1, ?2, 'feed', 'x', 0)", [b, sb]).unwrap();
+    // Specials of the same number but another name are not the same season.
+    s.add_season(a, Some(2), "鎮魂歌篇", "tv").unwrap();
+    s.add_season(b, Some(2), "劇場版", "movie").unwrap();
+    s.merge_works(a, b).unwrap();
+
+    let d = s.work_detail(a).unwrap();
+    assert_eq!(d.seasons.iter().map(|x| x.season.title.as_str()).collect::<Vec<_>>(), ["", "鎮魂歌篇", "劇場版"]);
+    let one = &d.seasons[0];
+    assert_eq!((one.season.id, one.season.skip_intro_end, one.season.year, one.score, one.comment_count), (sa, Some(90.0), Some(2023), Some(7.0), 1));
+    assert_eq!(one.episodes.iter().map(|e| (e.episode.number, e.media.len())).collect::<Vec<_>>(), [(Some(1.0), 2), (Some(2.0), 2), (Some(3.0), 1)]);
+    assert!(one.episodes[0].progress.as_ref().unwrap().finished);
+    assert_eq!(one.episodes[1].progress.as_ref().unwrap().position, 300.0);
+    assert_eq!(one.episodes.iter().map(|e| e.score).collect::<Vec<_>>(), [Some(9.0), Some(6.0), None], "the target's own rating stays");
+    assert_eq!(one.episodes[1].comment_count, 1);
+    assert_eq!(d.next_up, Some(mb[1]));
+    assert_eq!(s.play_context(ma[0]).unwrap().next_media_id.map(|m| s.get_media(m).unwrap().episode_id), Some(Some(ea[1])));
+    assert_eq!(s.list_subscriptions(Some(a)).unwrap()[0].season_id, Some(sa));
+}
+
+#[test]
+fn merging_books_joins_volumes_and_language_versions_only() {
+    let s = store();
+    let book = |title: &str, lang: &str, part: &str| {
+        let w = s.create_work("novel", title).unwrap().id;
+        let se = s.add_season(w, None, "", "book").unwrap().id;
+        let e = s.add_episode(se, None, part, "main").unwrap().id;
+        let m = s.reading_media(std::path::Path::new(&format!("/{title}.txt")), "text").unwrap().id;
+        s.set_media_lang(m, lang).unwrap();
+        s.attach_media(m, Some(e)).unwrap();
+        w
+    };
+    let count = |w: i64| s.season_views(w).unwrap().iter().map(|x| x.episodes.len()).collect::<Vec<_>>();
+    let (ja, zh, other) = (book("旅", "ja", ""), book("旅行", "zh-Hant", ""), book("別的書", "zh-Hant", ""));
+    s.merge_works(ja, zh).unwrap();
+    assert_eq!(count(ja), [1], "two languages of one book");
+    s.merge_works(ja, other).unwrap();
+    assert_eq!(count(ja), [2], "another book stays its own");
+}
+
+#[test]
+fn a_cover_file_goes_with_its_last_user() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("covers");
+    std::fs::create_dir(&dir).unwrap();
+    let mut s = store();
+    s.covers_dir = Some(dir.clone());
+    let put = |n: &str| std::fs::write(dir.join(n), b"x").unwrap();
+    let files = || {
+        let mut v: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    };
+    ["1.jpg", "2.jpg", "3.jpg", "mine.jpg"].into_iter().for_each(put);
+    std::fs::write(t.path().join("library.db"), b"x").unwrap();
+    let work = |title: &str, c: &str| {
+        let w = s.create_work("anime", title).unwrap().id;
+        s.update_work(w, &WorkPatch { cover: Some(c.into()), ..Default::default() }).unwrap();
+        w
+    };
+    let cover = |w: i64, c: &str| drop(s.update_work(w, &WorkPatch { cover: Some(c.into()), ..Default::default() }).unwrap());
+    let (a, b) = (work("a", "cover/1.jpg"), work("b", "cover/1.jpg"));
+    cover(a, "cover/2.jpg");
+    assert_eq!(files(), ["1.jpg", "2.jpg", "3.jpg", "mine.jpg"], "b still uses 1");
+    cover(b, "cover/3.jpg");
+    assert_eq!(files(), ["2.jpg", "3.jpg", "mine.jpg"]);
+    s.update_work(b, &WorkPatch { favorite: Some(true), ..Default::default() }).unwrap();
+    cover(b, "cover/3.jpg"); // the same file written again
+    assert_eq!(files(), ["2.jpg", "3.jpg", "mine.jpg"]);
+    // Merging into a work without a cover hands the picture on.
+    let c = s.create_work("anime", "c").unwrap().id;
+    s.merge_works(c, b).unwrap();
+    assert_eq!(s.get_work(c).unwrap().cover, "cover/3.jpg");
+    assert_eq!(files(), ["2.jpg", "3.jpg", "mine.jpg"]);
+    s.merge_works(c, a).unwrap();
+    assert_eq!(files(), ["3.jpg", "mine.jpg"]);
+    s.delete_work(c).unwrap();
+    assert_eq!(files(), ["mine.jpg"]);
+    // Nothing outside the folder, whatever a synced row says.
+    for bad in ["cover/../library.db", "cover/..\\library.db", "thumb/x/0", "cover/"] {
+        s.delete_work(work("bad", bad)).unwrap();
+    }
+    assert!(t.path().join("library.db").exists() && dir.exists());
+    // Replaced or deleted on another device.
+    ["4.jpg", "5.jpg"].into_iter().for_each(put);
+    let (x, y) = (work("x", "cover/4.jpg"), work("y", "cover/5.jpg"));
+    let other = store();
+    other.sync_apply(&s.sync_export(0).unwrap()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    other.update_work(other.find_work_by_title("x").unwrap().unwrap(), &WorkPatch { cover: Some(String::new()), ..Default::default() }).unwrap();
+    other.delete_work(other.find_work_by_title("y").unwrap().unwrap()).unwrap();
+    s.sync_apply(&other.sync_export(0).unwrap()).unwrap();
+    assert!(s.get_work(x).unwrap().cover.is_empty() && s.get_work(y).is_err());
+    assert_eq!(files(), ["mine.jpg"]);
+}

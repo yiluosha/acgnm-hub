@@ -72,7 +72,8 @@ works         作品：kind(anime|movie|comic|novel|illustration|game|other)、t
               year、synopsis、cover、watch_status(plan|watching|completed|on_hold|dropped)、universe_id、
               reader（這部作品的閱讀方式，JSON）
 seasons       季／篇章：work_id、number、title、kind(tv|movie|ova|ona|special)
-episodes      集：season_id、number(REAL，可 12.5)、title、kind(main|sp|op|ed|pv)
+episodes      集：season_id、number(REAL，可 12.5)、title、kind(main|sp|op|ed|pv)、
+              watched（沒有片源時手動標記看過；有片源的記在 progress）
 media         實際可播放的來源：episode_id(可空)、source(local|youtube|url|plugin:x|bahamut|web)、uri、title、duration、
               format(空=影片|pages|text|image)、lang、align（手動指定的日中對齊）、hidden（移除過，掃描時不再加回）
 progress      續播：media_id、position、duration、finished、play_count、updated_at（Reader 存的是頁或段的序號與總數）

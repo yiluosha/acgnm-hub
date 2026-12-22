@@ -4,7 +4,8 @@ use crate::model::*;
 use crate::parse::title_key;
 use anyhow::{anyhow, bail, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 /// User-adjustable library behaviour (from settings; no database columns).
 #[derive(Debug, Clone)]
@@ -72,6 +73,9 @@ fn score_from_db(v: Option<i64>) -> Option<f64> {
 pub struct Store {
     pub conn: Connection,
     pub rules: Rules,
+    /// Folder of the pictures that `works.cover` = "cover/<file>" names. When set, a file is deleted as soon
+    /// as the last work using it is gone or has another cover.
+    pub covers_dir: Option<PathBuf>,
 }
 
 const WORK_COLS: &str = "w.id, w.kind, w.title, w.title_native, w.title_alt, w.year, w.synopsis, w.cover, w.watch_status, w.favorite, w.universe_id, w.external_ids, w.created_at, w.updated_at, w.doujin, w.reader";
@@ -116,9 +120,11 @@ fn row_season(r: &Row) -> rusqlite::Result<Season> {
 const SEASON_COLS: &str = "id, work_id, number, title, kind, year, sort_order, skip_intro_start, skip_intro_end, skip_outro_start";
 
 fn row_episode(r: &Row) -> rusqlite::Result<Episode> {
-    Ok(Episode { id: r.get(0)?, season_id: r.get(1)?, number: r.get(2)?, title: r.get(3)?, kind: r.get(4)?, is_new: r.get(5)? })
+    Ok(Episode { id: r.get(0)?, season_id: r.get(1)?, number: r.get(2)?, title: r.get(3)?, kind: r.get(4)?, is_new: r.get(5)?, watched: r.get(6)? })
 }
-const EP_COLS: &str = "id, season_id, number, title, kind, is_new";
+const EP_COLS: &str = "id, season_id, number, title, kind, is_new, watched";
+/// SQL: episode `e` has been watched.
+const WATCHED: &str = "(e.watched=1 OR EXISTS (SELECT 1 FROM media m JOIN progress p ON p.media_id=m.id WHERE m.episode_id=e.id AND p.finished=1))";
 
 fn row_media(r: &Row) -> rusqlite::Result<Media> {
     Ok(Media {
@@ -150,6 +156,45 @@ pub fn resume_reading(p: Option<&Progress>) -> f64 {
 /// Begun but not at the very start: seconds for videos, any page for reading formats.
 fn has_begun(m: &Media, position: f64) -> bool {
     position > if m.is_reading() { 0.0 } else { 5.0 }
+}
+
+/// SQL condition for the episodes (`e`) that belong to a target with id ?1.
+fn episodes_of(target_type: &str) -> Result<&'static str> {
+    Ok(match target_type {
+        "media" => "e.id=(SELECT episode_id FROM media WHERE id=?1)",
+        "episode" => "e.id=?1",
+        "season" => "e.season_id=?1",
+        "work" => "e.season_id IN (SELECT id FROM seasons WHERE work_id=?1)",
+        _ => bail!("無法標記 {target_type}"),
+    })
+}
+
+fn is_main(e: &Episode) -> bool {
+    matches!(e.kind.as_str(), "main" | "movie")
+}
+
+/// Whether two entries of seasons being merged are the same one. `there`: how many the target season has.
+fn same_episode(a: &EpisodeView, b: &EpisodeView, there: usize, reading: bool) -> bool {
+    let (x, y) = (&a.episode, &b.episode);
+    if x.kind != y.kind || x.number != y.number {
+        return false;
+    }
+    let (tx, ty) = (x.title.trim().to_lowercase(), y.title.trim().to_lowercase());
+    if x.number.is_some() || (tx == ty && !tx.is_empty()) {
+        return true;
+    }
+    // Neither number nor title: a movie, an opening. For books only the other language of the only one there is.
+    let langs = |e: &EpisodeView| e.media.iter().map(|m| m.lang.split('-').next().unwrap_or("").to_string()).collect::<Vec<_>>();
+    let (lx, ly) = (langs(a), langs(b));
+    tx == ty && (!reading || (there == 1 && !lx.is_empty() && !ly.is_empty() && lx.iter().chain(&ly).all(|l| !l.is_empty()) && lx.iter().all(|l| !ly.contains(l))))
+}
+
+/// The source of an episode to open: the version that was being read or watched (e.g. the Japanese one), or
+/// the preferred one. Never a file known to be gone.
+fn playable(e: &EpisodeView) -> Option<&Media> {
+    let begun = e.progress.as_ref().filter(|p| !p.finished).map(|p| p.media_id);
+    let there = || e.media.iter().filter(|m| !m.missing);
+    there().find(|m| Some(m.id) == begun).or_else(|| there().next())
 }
 
 fn row_progress(r: &Row) -> rusqlite::Result<Progress> {
@@ -211,7 +256,7 @@ pub fn fmt_num(n: f64) -> String {
 
 impl Store {
     pub fn new(conn: Connection) -> Self {
-        Store { conn, rules: Rules::default() }
+        Store { conn, rules: Rules::default(), covers_dir: None }
     }
 
     // ───────────────────────── works ─────────────────────────
@@ -237,6 +282,7 @@ impl Store {
 
     pub fn update_work(&self, id: i64, p: &WorkPatch) -> Result<Work> {
         let mut w = self.get_work(id)?;
+        let old_cover = w.cover.clone();
         if let Some(v) = &p.kind {
             if !WORK_KINDS.contains(&v.as_str()) {
                 bail!("未知的作品類型 {v}");
@@ -272,10 +318,38 @@ impl Store {
             ],
         )?;
         self.refresh_work_keys(id)?;
+        if w.cover != old_cover {
+            self.drop_cover(&old_cover);
+        }
         self.get_work(id)
     }
 
+    /// Delete a cover's file unless a work still uses it. Only plain names in the covers folder: `cover` can
+    /// also be a page of a comic ("thumb/…"), and a synced one may be anything.
+    pub(crate) fn drop_cover(&self, cover: &str) {
+        let (Some(dir), Some(name)) = (&self.covers_dir, cover.strip_prefix("cover/")) else { return };
+        if name.is_empty() || name.contains(['/', '\\', ':']) || name.contains("..") {
+            return;
+        }
+        // Windows file names ignore case.
+        let used = self.conn.query_row("SELECT EXISTS (SELECT 1 FROM works WHERE cover=?1 COLLATE NOCASE)", [cover], |r| r.get(0)).unwrap_or(true);
+        if !used {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+    }
+
+    /// All covers that name a file, to find out afterwards which ones a bigger change left unused.
+    pub(crate) fn cover_files(&self) -> Result<HashSet<String>> {
+        if self.covers_dir.is_none() {
+            return Ok(HashSet::new());
+        }
+        let mut st = self.conn.prepare("SELECT DISTINCT cover FROM works WHERE cover LIKE 'cover/%'")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn delete_work(&self, id: i64) -> Result<()> {
+        let cover: Option<String> = self.conn.query_row("SELECT cover FROM works WHERE id=?1", [id], |r| r.get(0)).optional()?;
         let tx = self.conn.unchecked_transaction()?;
         // Keep media rows (and their progress) but detach them; drop comments/ratings tied to this work's tree.
         tx.execute(
@@ -290,30 +364,48 @@ impl Store {
              OR (target_type='episode' AND target_id IN (SELECT e.id FROM episodes e JOIN seasons s ON s.id=e.season_id WHERE s.work_id=?1))",
             [id],
         )?;
-        // The files stay on disk; without this the next scan would file them again.
-        tx.execute(
-            "UPDATE media SET hidden=1 WHERE source='local' AND format<>'' AND episode_id IN
-               (SELECT e.id FROM episodes e JOIN seasons s ON s.id=e.season_id WHERE s.work_id=?1)",
-            [id],
-        )?;
+        self.hide_media("work", id)?;
         tx.execute("DELETE FROM works WHERE id=?1", [id])?;
         tx.commit()?;
+        self.drop_cover(&cover.unwrap_or_default());
         Ok(())
     }
 
-    /// Merge `from` into `into`: seasons, tags, creators, relations, comments, ratings (kept if target had none).
+    /// Before something is deleted: its files stay on disk, and without this the next scan would file them again.
+    fn hide_media(&self, target_type: &str, id: i64) -> Result<()> {
+        self.conn.execute(&format!("UPDATE media SET hidden=1 WHERE episode_id IN (SELECT e.id FROM episodes e WHERE {})", episodes_of(target_type)?), [id])?;
+        Ok(())
+    }
+
+    /// Let the scanner file removed files below this folder again. Returns how many there are.
+    pub fn unhide_under(&self, dir: &std::path::Path) -> Result<usize> {
+        let removed: Vec<(i64, String)> = {
+            let mut st = self.conn.prepare("SELECT id, uri FROM media WHERE hidden=1 AND source='local' AND episode_id IS NULL")?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut n = 0;
+        for (id, _) in removed.iter().filter(|(_, uri)| std::path::Path::new(uri).starts_with(dir)) {
+            n += self.conn.execute("UPDATE media SET hidden=0 WHERE id=?1", [id])?;
+        }
+        Ok(n)
+    }
+
+    /// Merge `from` into `into`: seasons and episodes (equal ones become one, with the sources of both), tags,
+    /// creators, relations, comments, ratings (kept if target had none).
     pub fn merge_works(&self, into: i64, from: i64) -> Result<()> {
         if into == from {
             bail!("不能把作品合併到自己");
         }
+        let cover = self.get_work(from)?.cover;
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute("UPDATE seasons SET work_id=?1 WHERE work_id=?2", params![into, from])?;
+        self.merge_seasons(into, from)?;
+        tx.execute("UPDATE works SET cover=?2 WHERE id=?1 AND cover=''", params![into, cover])?;
         tx.execute("INSERT OR IGNORE INTO work_tags (work_id, tag_id) SELECT ?1, tag_id FROM work_tags WHERE work_id=?2", params![into, from])?;
         tx.execute("INSERT OR IGNORE INTO work_creators (work_id, creator_id, role) SELECT ?1, creator_id, role FROM work_creators WHERE work_id=?2", params![into, from])?;
         tx.execute("INSERT OR IGNORE INTO relations (from_work, to_work, kind) SELECT ?1, to_work, kind FROM relations WHERE from_work=?2 AND to_work<>?1", params![into, from])?;
         tx.execute("INSERT OR IGNORE INTO relations (from_work, to_work, kind) SELECT from_work, ?1, kind FROM relations WHERE to_work=?2 AND from_work<>?1", params![into, from])?;
-        tx.execute("UPDATE comments SET target_id=?1 WHERE target_type='work' AND target_id=?2", params![into, from])?;
-        tx.execute("INSERT OR IGNORE INTO ratings (target_type, target_id, score, updated_at) SELECT 'work', ?1, score, updated_at FROM ratings WHERE target_type='work' AND target_id=?2", params![into, from])?;
+        self.move_feedback("work", from, "work", into)?;
         tx.execute("INSERT OR IGNORE INTO work_keys (work_id, key) SELECT ?1, key FROM work_keys WHERE work_id=?2", params![into, from])?;
         tx.execute("UPDATE subscriptions SET work_id=?1 WHERE work_id=?2", params![into, from])?;
         tx.execute("UPDATE works SET doujin=1 WHERE id=?1 AND doujin=0 AND EXISTS (SELECT 1 FROM works WHERE id=?2 AND doujin=1)", params![into, from])?;
@@ -325,10 +417,58 @@ impl Store {
                (SELECT min(id) FROM doujin_origins GROUP BY work_id, COALESCE('w'||origin_work_id, 'u'||universe_id, 'n'||lower(name)))",
             [],
         )?;
-        tx.execute("DELETE FROM ratings WHERE target_type='work' AND target_id=?1", [from])?;
         tx.execute("DELETE FROM works WHERE id=?1", [from])?;
+        self.refresh_auto_status(into)?;
         tx.commit()?;
-        // Fold title of merged work into alt titles.
+        self.drop_cover(&cover);
+        Ok(())
+    }
+
+    fn merge_seasons(&self, into: i64, from: i64) -> Result<()> {
+        let have = self.seasons(into)?;
+        for s in self.seasons(from)? {
+            // Like the scanners: videos go by season number, volumes and chapters by kind.
+            let same = |t: &&Season| {
+                let kind = if reading_unit(&t.kind).or(reading_unit(&s.kind)).is_some() { t.kind == s.kind } else { t.number == s.number };
+                kind && (t.title.is_empty() || s.title.is_empty() || t.title == s.title)
+            };
+            let Some(t) = have.iter().find(same) else {
+                self.conn.execute("UPDATE seasons SET work_id=?1 WHERE id=?2", params![into, s.id])?;
+                continue;
+            };
+            let there = self.episode_views(t.id)?;
+            for e in self.episode_views(s.id)? {
+                match there.iter().find(|x| same_episode(x, &e, there.len(), reading_unit(&t.kind).is_some())) {
+                    Some(x) => self.merge_episode(x.episode.id, &e.episode)?,
+                    None => {
+                        self.conn.execute("UPDATE episodes SET season_id=?1 WHERE id=?2", params![t.id, e.episode.id])?;
+                    }
+                }
+            }
+            self.move_feedback("season", s.id, "season", t.id)?;
+            self.conn.execute("UPDATE subscriptions SET season_id=?1 WHERE season_id=?2", params![t.id, s.id])?;
+            let mut p = SeasonPatch { year: Some(t.year.or(s.year)), ..Default::default() };
+            if t.title.is_empty() {
+                p.title = Some(s.title);
+            }
+            if t.skip_intro_start.or(t.skip_intro_end).or(t.skip_outro_start).is_none() {
+                (p.skip_intro_start, p.skip_intro_end, p.skip_outro_start) = (Some(s.skip_intro_start), Some(s.skip_intro_end), Some(s.skip_outro_start));
+            }
+            self.update_season(t.id, &p)?;
+            self.conn.execute("DELETE FROM seasons WHERE id=?1", [s.id])?;
+        }
+        Ok(())
+    }
+
+    /// Progress belongs to the sources, so it comes along with them.
+    fn merge_episode(&self, into: i64, from: &Episode) -> Result<()> {
+        self.conn.execute("UPDATE media SET episode_id=?1 WHERE episode_id=?2", params![into, from.id])?;
+        self.move_feedback("episode", from.id, "episode", into)?;
+        self.conn.execute(
+            "UPDATE episodes SET title=CASE title WHEN '' THEN ?2 ELSE title END, is_new=min(is_new, ?3), watched=max(watched, ?4) WHERE id=?1",
+            params![into, from.title, from.is_new, from.watched],
+        )?;
+        self.conn.execute("DELETE FROM episodes WHERE id=?1", [from.id])?;
         Ok(())
     }
 
@@ -398,10 +538,15 @@ impl Store {
             args.push(V::Integer(c));
         }
         if let Some(q) = f.query.as_ref().map(|q| q.trim()).filter(|q| !q.is_empty()) {
-            let like = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
-            let key = format!("%{}%", title_key(q));
-            wh.push("(w.title LIKE ? ESCAPE '\\' OR w.title_native LIKE ? ESCAPE '\\' OR w.title_alt LIKE ? ESCAPE '\\' OR w.id IN (SELECT work_id FROM work_keys WHERE key LIKE ?))".into());
-            args.extend([V::Text(like.clone()), V::Text(like.clone()), V::Text(like), V::Text(key)]);
+            let like = like(q);
+            // Nothing is left of a symbol like ★ in a key, and an empty key would match every work.
+            let key = title_key(q);
+            let by_key = if key.is_empty() { "" } else { " OR w.id IN (SELECT work_id FROM work_keys WHERE key LIKE ?)" };
+            wh.push(format!("(w.title LIKE ? ESCAPE '\\' OR w.title_native LIKE ? ESCAPE '\\' OR w.title_alt LIKE ? ESCAPE '\\'{by_key})"));
+            args.extend([V::Text(like.clone()), V::Text(like.clone()), V::Text(like)]);
+            if !key.is_empty() {
+                args.push(V::Text(format!("%{key}%")));
+            }
         }
         if let Some(m) = f.min_score {
             wh.push("r.score >= ?".into());
@@ -444,8 +589,7 @@ impl Store {
             "SELECT w.id, w.kind, w.title, w.title_native, w.year, w.cover, w.watch_status, w.favorite, w.updated_at,
                 (SELECT score FROM ratings WHERE target_type='work' AND target_id=w.id),
                 (SELECT COUNT(*) FROM episodes e JOIN seasons s ON s.id=e.season_id WHERE s.work_id=w.id AND e.kind IN ('main','movie')),
-                (SELECT COUNT(DISTINCT e.id) FROM episodes e JOIN seasons s ON s.id=e.season_id JOIN media m ON m.episode_id=e.id
-                    JOIN progress p ON p.media_id=m.id WHERE s.work_id=w.id AND p.finished=1 AND e.kind IN ('main','movie')),
+                (SELECT COUNT(*) FROM episodes e JOIN seasons s ON s.id=e.season_id WHERE s.work_id=w.id AND e.kind IN ('main','movie') AND {WATCHED}),
                 (SELECT COUNT(*) FROM episodes e JOIN seasons s ON s.id=e.season_id WHERE s.work_id=w.id AND e.is_new=1),
                 (SELECT MAX(p.updated_at) FROM progress p JOIN media m ON m.id=p.media_id JOIN episodes e ON e.id=m.episode_id
                     JOIN seasons s ON s.id=e.season_id WHERE s.work_id=w.id),
@@ -567,7 +711,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// First unfinished main episode after the last one watched, with playable media.
+    /// First unfinished main episode after the last main one watched, with playable media.
     pub fn next_up(&self, work_id: i64) -> Result<Option<i64>> {
         let seasons = self.season_views(work_id)?;
         let mut last_watched: Option<(usize, usize)> = None;
@@ -575,7 +719,8 @@ impl Store {
         for (si, s) in seasons.iter().enumerate() {
             for (ei, e) in s.episodes.iter().enumerate() {
                 if let Some(p) = &e.progress {
-                    if p.finished {
+                    // Specials come after all seasons, so a finished one says nothing about where you are.
+                    if p.finished && is_main(&e.episode) {
                         last_watched = Some((si, ei));
                     }
                     if last_touched.map(|(t, _)| p.updated_at > t).unwrap_or(true) {
@@ -587,10 +732,9 @@ impl Store {
         // Resume an unfinished most-recent episode first.
         if let Some((_, (si, ei))) = last_touched {
             let e = &seasons[si].episodes[ei];
-            if let (Some(p), Some(m)) = (&e.progress, e.media.first()) {
+            if let (Some(p), Some(m)) = (&e.progress, playable(e)) {
                 if !p.finished && has_begun(m, p.position) {
-                    // The version that was being read or watched (e.g. the Japanese one), if it's still there.
-                    return Ok(Some(e.media.iter().find(|m| m.id == p.media_id && !m.missing).unwrap_or(m).id));
+                    return Ok(Some(m.id));
                 }
             }
         }
@@ -602,8 +746,8 @@ impl Store {
         Ok(flat
             .iter()
             .skip(start)
-            .find(|e| matches!(e.episode.kind.as_str(), "main" | "movie") && !e.media.is_empty() && !e.progress.as_ref().map(|p| p.finished).unwrap_or(false))
-            .and_then(|e| e.media.first().map(|m| m.id)))
+            .filter(|e| is_main(&e.episode) && !e.progress.as_ref().map(|p| p.finished).unwrap_or(false))
+            .find_map(|e| playable(e).map(|m| m.id)))
     }
 
     // ───────────────────────── seasons & episodes ─────────────────────────
@@ -666,7 +810,10 @@ impl Store {
     }
 
     pub fn delete_season(&self, id: i64) -> Result<()> {
-        self.conn.execute("DELETE FROM seasons WHERE id=?1", [id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        self.hide_media("season", id)?;
+        tx.execute("DELETE FROM seasons WHERE id=?1", [id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -694,7 +841,10 @@ impl Store {
         let mut out = Vec::with_capacity(eps.len());
         for e in eps {
             let media = self.episode_media(e.id)?;
-            let progress = self.best_progress(&media)?;
+            let mut progress = self.best_progress(&media)?;
+            if e.watched {
+                progress.get_or_insert_with(Default::default).finished = true;
+            }
             let score = self.get_rating("episode", e.id)?;
             let comment_count = self.comment_count("episode", e.id)?;
             out.push(EpisodeView { episode: e, media, progress, score, comment_count });
@@ -750,7 +900,10 @@ impl Store {
     }
 
     pub fn delete_episode(&self, id: i64) -> Result<()> {
-        self.conn.execute("DELETE FROM episodes WHERE id=?1", [id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        self.hide_media("episode", id)?;
+        tx.execute("DELETE FROM episodes WHERE id=?1", [id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -799,8 +952,11 @@ impl Store {
         Ok(self.conn.query_row(&format!("SELECT {MEDIA_COLS} FROM media WHERE uri=?1"), [uri], row_media).optional()?)
     }
 
+    /// Used when something is opened or added by hand or by a tracker, so it also takes back a removed file:
+    /// the next scan files it again.
     pub fn get_or_create_media(&self, source: &str, uri: &str, title: &str) -> Result<Media> {
         if let Some(m) = self.media_by_uri(uri)? {
+            self.conn.execute("UPDATE media SET hidden=0 WHERE id=?1 AND hidden=1", [m.id])?;
             if m.missing && source == "local" {
                 self.conn.execute("UPDATE media SET missing=0 WHERE id=?1", [m.id])?;
             }
@@ -815,6 +971,21 @@ impl Store {
 
     pub fn attach_media(&self, media_id: i64, episode_id: Option<i64>) -> Result<()> {
         self.conn.execute("UPDATE media SET episode_id=?2 WHERE id=?1", params![media_id, episode_id])?;
+        if let Some(e) = episode_id {
+            // Rated or commented on while it was a loose file: from now on that is about the episode.
+            self.move_feedback("media", media_id, "episode", e)?;
+        }
+        Ok(())
+    }
+
+    /// Hand comments and the rating over to another target, which keeps its own rating if it has one.
+    fn move_feedback(&self, from_type: &str, from: i64, to_type: &str, to: i64) -> Result<()> {
+        self.conn.execute("UPDATE comments SET target_type=?3, target_id=?4 WHERE target_type=?1 AND target_id=?2", params![from_type, from, to_type, to])?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO ratings (target_type, target_id, score, updated_at) SELECT ?3, ?4, score, updated_at FROM ratings WHERE target_type=?1 AND target_id=?2",
+            params![from_type, from, to_type, to],
+        )?;
+        self.conn.execute("DELETE FROM ratings WHERE target_type=?1 AND target_id=?2", params![from_type, from])?;
         Ok(())
     }
 
@@ -850,9 +1021,10 @@ impl Store {
         let (mut media, mut removed) = (0, 0);
         for e in eps {
             let touched: i64 = tx.query_row(
-                "SELECT (SELECT COUNT(*) FROM progress p JOIN media m ON m.id=p.media_id WHERE m.episode_id=?1)
-                      + (SELECT COUNT(*) FROM comments WHERE target_type='episode' AND target_id=?1)
-                      + (SELECT COUNT(*) FROM ratings WHERE target_type='episode' AND target_id=?1)",
+                "SELECT (SELECT watched FROM episodes WHERE id=?1)
+                      + (SELECT COUNT(*) FROM progress p JOIN media m ON m.id=p.media_id WHERE m.episode_id=?1)
+                      + (SELECT COUNT(*) FROM comments WHERE (target_type='episode' AND target_id=?1) OR (target_type='media' AND target_id IN (SELECT id FROM media WHERE episode_id=?1)))
+                      + (SELECT COUNT(*) FROM ratings WHERE (target_type='episode' AND target_id=?1) OR (target_type='media' AND target_id IN (SELECT id FROM media WHERE episode_id=?1)))",
                 [e],
                 |r| r.get(0),
             )?;
@@ -963,10 +1135,9 @@ impl Store {
         if status == "on_hold" || status == "dropped" {
             return Ok(None);
         }
-        let watched = "EXISTS (SELECT 1 FROM media m JOIN progress p ON p.media_id=m.id WHERE m.episode_id=e.id AND p.finished=1)";
         let (total, done, new_unwatched): (i64, i64, i64) = self.conn.query_row(
             &format!(
-                "SELECT COUNT(*), COALESCE(SUM({watched}), 0), COALESCE(SUM(e.is_new=1 AND NOT {watched}), 0)
+                "SELECT COUNT(*), COALESCE(SUM({WATCHED}), 0), COALESCE(SUM(e.is_new=1 AND NOT {WATCHED}), 0)
                  FROM episodes e JOIN seasons s ON s.id=e.season_id WHERE s.work_id=?1 AND e.kind IN {COUNTED_KINDS}"
             ),
             [work_id],
@@ -974,8 +1145,8 @@ impl Store {
         )?;
         let started: bool = self.conn.query_row(
             &format!(
-                "SELECT EXISTS (SELECT 1 FROM episodes e JOIN seasons s ON s.id=e.season_id JOIN media m ON m.episode_id=e.id
-                 JOIN progress p ON p.media_id=m.id WHERE s.work_id=?1 AND e.kind NOT IN {IGNORED_KINDS})"
+                "SELECT EXISTS (SELECT 1 FROM episodes e JOIN seasons s ON s.id=e.season_id WHERE s.work_id=?1 AND e.kind NOT IN {IGNORED_KINDS}
+                   AND (e.watched=1 OR EXISTS (SELECT 1 FROM media m JOIN progress p ON p.media_id=m.id WHERE m.episode_id=e.id)))"
             ),
             [work_id],
             |r| r.get(0),
@@ -995,25 +1166,18 @@ impl Store {
 
     /// Mark an episode / season / work as watched or unwatched.
     pub fn set_watched(&self, target_type: &str, target_id: i64, watched: bool) -> Result<()> {
-        let media_ids: Vec<i64> = match target_type {
+        let eps = episodes_of(target_type)?;
+        let media_ids = match target_type {
             "media" => vec![target_id],
-            "episode" => self.ids("SELECT id FROM media WHERE episode_id=?1", [target_id])?,
-            "season" => self.ids("SELECT m.id FROM media m JOIN episodes e ON e.id=m.episode_id WHERE e.season_id=?1", [target_id])?,
-            "work" => self.ids(
-                "SELECT m.id FROM media m JOIN episodes e ON e.id=m.episode_id JOIN seasons s ON s.id=e.season_id WHERE s.work_id=?1",
-                [target_id],
-            )?,
-            _ => bail!("無法標記 {target_type}"),
+            _ => self.ids(&format!("SELECT m.id FROM media m JOIN episodes e ON e.id=m.episode_id WHERE {eps}"), [target_id])?,
         };
+        let works = self.ids(&format!("SELECT DISTINCT s.work_id FROM episodes e JOIN seasons s ON s.id=e.season_id WHERE {eps}"), [target_id])?;
+        // Without a source there is no progress to keep it in, so the episode itself remembers.
+        self.conn.execute(
+            &format!("UPDATE episodes AS e SET watched=?2 WHERE {eps} AND watched<>?2 AND (?2=0 OR NOT EXISTS (SELECT 1 FROM media m WHERE m.episode_id=e.id))"),
+            params![target_id, watched],
+        )?;
         let t = now();
-        let mut works: Vec<i64> = vec![];
-        for &m in &media_ids {
-            if let Some(w) = self.work_of_media(m)? {
-                if !works.contains(&w) {
-                    works.push(w);
-                }
-            }
-        }
         for m in media_ids {
             if watched {
                 self.conn.execute(
@@ -1034,18 +1198,18 @@ impl Store {
     pub fn continue_watching(&self, limit: i64) -> Result<Vec<ContinueItem>> {
         // Latest progress per work (or per loose media), unfinished first, then "next episode" for finished ones.
         let mut st = self.conn.prepare(
-            "SELECT p.media_id, p.position, p.duration, p.finished, p.updated_at, s.work_id
+            "SELECT p.media_id, p.position, p.duration, p.finished, p.updated_at, s.work_id, m.missing
              FROM progress p JOIN media m ON m.id=p.media_id
              LEFT JOIN episodes e ON e.id=m.episode_id LEFT JOIN seasons s ON s.id=e.season_id
-             WHERE m.format<>'image' AND m.hidden=0
+             WHERE m.format<>'image' AND (m.hidden=0 OR m.episode_id IS NOT NULL)
              ORDER BY p.updated_at DESC LIMIT 400",
         )?;
-        let rows: Vec<(i64, f64, Option<f64>, bool, i64, Option<i64>)> = st
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+        let rows: Vec<(i64, f64, Option<f64>, bool, i64, Option<i64>, bool)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let mut seen_works = std::collections::HashSet::new();
         let mut out = vec![];
-        for (media_id, position, duration, finished, updated_at, work_id) in rows {
+        for (media_id, position, duration, finished, updated_at, work_id, missing) in rows {
             if out.len() as i64 >= limit {
                 break;
             }
@@ -1054,7 +1218,7 @@ impl Store {
                     if !seen_works.insert(w) {
                         continue;
                     }
-                    if finished {
+                    if finished || missing {
                         match self.next_up(w)? {
                             Some(n) => n,
                             None => continue,
@@ -1064,7 +1228,7 @@ impl Store {
                     }
                 }
                 None => {
-                    if finished {
+                    if finished || missing {
                         continue;
                     }
                     media_id
@@ -1106,18 +1270,10 @@ impl Store {
         if let (Some(ep), Some(s)) = (&episode, &season) {
             // Ordered list of playable episodes across the work's seasons (main/movie first per season order).
             let seasons = self.season_views(s.work_id)?;
-            let same_kind = |k: &str| matches!(k, "main" | "movie") == matches!(ep.kind.as_str(), "main" | "movie");
-            let flat: Vec<(i64, i64)> = seasons
-                .iter()
-                .flat_map(|sv| sv.episodes.iter())
-                .filter(|e| same_kind(&e.episode.kind) && !e.media.is_empty())
-                .map(|e| (e.episode.id, e.media[0].id))
-                .collect();
-            if let Some(i) = flat.iter().position(|(eid, _)| *eid == ep.id) {
-                if i > 0 {
-                    prev = Some(flat[i - 1].1);
-                }
-                next = flat.get(i + 1).map(|x| x.1);
+            let flat: Vec<&EpisodeView> = seasons.iter().flat_map(|sv| sv.episodes.iter()).filter(|e| is_main(&e.episode) == is_main(ep)).collect();
+            if let Some(i) = flat.iter().position(|e| e.episode.id == ep.id) {
+                prev = flat[..i].iter().rev().find_map(|e| playable(e)).map(|m| m.id);
+                next = flat[i + 1..].iter().find_map(|e| playable(e)).map(|m| m.id);
             }
         }
         let (display_title, display_subtitle) = match (&work, &episode) {
@@ -1418,9 +1574,9 @@ impl Store {
     // ───────────────────────── creators ─────────────────────────
 
     pub fn list_creators(&self, query: Option<&str>) -> Result<Vec<Creator>> {
-        let q = format!("%{}%", query.unwrap_or("").trim());
+        let q = like(query.unwrap_or("").trim());
         let mut st = self.conn.prepare(
-            "SELECT id, name, name_native, kind, note FROM creators WHERE name LIKE ?1 OR name_native LIKE ?1 ORDER BY name COLLATE NOCASE LIMIT 500",
+            "SELECT id, name, name_native, kind, note FROM creators WHERE name LIKE ?1 ESCAPE '\\' OR name_native LIKE ?1 ESCAPE '\\' ORDER BY name COLLATE NOCASE LIMIT 500",
         )?;
         let rows = st.query_map([q], row_creator)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1729,6 +1885,11 @@ impl Store {
 
 fn check_target(t: &str) -> Result<()> {
     if TARGET_TYPES.contains(&t) { Ok(()) } else { Err(anyhow!("未知的對象類型 {t}")) }
+}
+
+/// LIKE pattern for "contains", to be used with ESCAPE '\'.
+fn like(q: &str) -> String {
+    format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))
 }
 
 pub fn file_name(uri: &str) -> String {

@@ -587,7 +587,7 @@ pub(crate) fn library(s: &Store, method: &str, a: &Value) -> Option<Result<Value
                 s.set_media_lang(arg(a, "id")?, &arg::<String>(a, "lang")?)?;
                 Ok(Value::Null)
             }
-            "media.unhide" => v(s.conn.execute("UPDATE media SET hidden=0 WHERE hidden=1", [])?),
+            "media.unhide" => v(s.conn.execute("UPDATE media SET hidden=0 WHERE hidden=1 AND source='local' AND episode_id IS NULL", [])?),
             _ => Ok(Value::Null),
         }
     };
