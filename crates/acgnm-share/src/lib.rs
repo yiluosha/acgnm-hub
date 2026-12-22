@@ -157,7 +157,8 @@ impl Share {
         if let Some(r) = running.as_ref() {
             return Ok(r.port);
         }
-        *lock(&self.devices) = Devices::load(&lock(&self.store))?;
+        let known = Devices::load(&lock(&self.store))?;
+        *lock(&self.devices) = known;
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(16).thread_name("share").enable_all().build()?;
         let listener = rt
             .block_on(async {
@@ -244,7 +245,7 @@ impl Share {
     }
 
     pub fn revoke(&self, id: i64) -> Result<()> {
-        lock(&self.devices).revoke(&lock(&self.store), id)
+        revoke(&self.devices, &self.store, id)
     }
 
     pub fn rename(&self, id: i64, name: &str) -> Result<()> {
@@ -252,8 +253,18 @@ impl Share {
         if name.is_empty() {
             bail!("名稱不可空白");
         }
-        lock(&self.devices).rename(&lock(&self.store), id, name)
+        lock(&self.store).conn.execute("UPDATE share_devices SET name=?2 WHERE id=?1", (id, name))?;
+        lock(&self.devices).rename(id, name);
+        Ok(())
     }
+}
+
+/// The device is out at once, even while a scan keeps the library busy.
+fn revoke(devices: &Mutex<Devices>, store: &Mutex<Store>, id: i64) -> Result<()> {
+    lock(devices).revoke(id);
+    lock(store).conn.execute("DELETE FROM share_devices WHERE id=?1", [id])?;
+    lock(devices).revoke(id); // sharing may have been switched on in between, which reads the list again
+    Ok(())
 }
 
 fn qr_svg(text: &str) -> Result<String> {
@@ -466,7 +477,8 @@ fn pair_device(st: &State, b: &Value) -> Result<Res> {
             }
         }
     }
-    let (token, _) = lock(&st.devices).add(&lock(&st.store), b["name"].as_str().unwrap_or(""))?;
+    let (token, device) = pair::add(&lock(&st.store), b["name"].as_str().unwrap_or(""))?;
+    lock(&st.devices).insert(&token, device);
     st.host.devices_changed();
     let mut r = json_res(StatusCode::OK, &json!({ "ok": true }));
     // 400 days is the longest browsers keep a cookie. No `Secure`: the LAN address has no certificate.
@@ -480,7 +492,7 @@ fn call(st: &State, device: &Arc<Device>, b: &Value) -> Result<Res> {
     let v = match method {
         "app.info" => json!({ "remote": true, "computer": computer_name(), "device": *lock(&device.name), "version": env!("CARGO_PKG_VERSION"), "assetBase": "/", "settings": st.host.settings() }),
         "unpair" => {
-            lock(&st.devices).revoke(&lock(&st.store), device.id)?;
+            revoke(&st.devices, &st.store, device.id)?;
             st.host.devices_changed();
             Value::Null
         }

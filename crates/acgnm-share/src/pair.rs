@@ -85,6 +85,8 @@ impl Device {
     }
 }
 
+/// Changes go to the library and to this copy one after the other, never with both locked: a folder scan can
+/// hold the library for minutes, and every request from a tablet looks here.
 #[derive(Default)]
 pub struct Devices(HashMap<String, Arc<Device>>);
 
@@ -101,36 +103,34 @@ impl Devices {
         self.0.get(&hash(token)).cloned()
     }
 
-    /// Returns the new device's token; this is the only time it exists on this side.
-    pub fn add(&mut self, s: &Store, name: &str) -> Result<(String, Arc<Device>)> {
-        let name: String = name.chars().filter(|c| !c.is_control()).take(40).collect();
-        let name = if name.trim().is_empty() { "平板".to_string() } else { name.trim().to_string() };
-        let token = random_hex(32);
-        let t = now();
-        s.conn.execute("INSERT INTO share_devices (name, token_hash, created_at, last_seen) VALUES (?1, ?2, ?3, ?3)", (&name, hash(&token), t))?;
-        let d = Arc::new(Device { id: s.conn.last_insert_rowid(), name: Mutex::new(name), alive: AtomicBool::new(true), last_seen: AtomicI64::new(t) });
-        self.0.insert(hash(&token), d.clone());
-        Ok((token, d))
+    pub fn insert(&mut self, token: &str, d: Device) {
+        self.0.insert(hash(token), Arc::new(d));
     }
 
-    pub fn rename(&self, s: &Store, id: i64, name: &str) -> Result<()> {
-        s.conn.execute("UPDATE share_devices SET name=?2 WHERE id=?1", (id, name))?;
+    pub fn rename(&self, id: i64, name: &str) {
         if let Some(d) = self.0.values().find(|d| d.id == id) {
             *crate::lock(&d.name) = name.to_string();
         }
-        Ok(())
     }
 
-    pub fn revoke(&mut self, s: &Store, id: i64) -> Result<()> {
-        s.conn.execute("DELETE FROM share_devices WHERE id=?1", [id])?;
+    pub fn revoke(&mut self, id: i64) {
         self.0.retain(|_, d| {
             if d.id == id {
                 d.alive.store(false, Ordering::Relaxed);
             }
             d.id != id
         });
-        Ok(())
     }
+}
+
+/// Store a new device. Returns its token; this is the only time it exists on this side.
+pub fn add(s: &Store, name: &str) -> Result<(String, Device)> {
+    let name: String = name.chars().filter(|c| !c.is_control()).take(40).collect();
+    let name = if name.trim().is_empty() { "平板".to_string() } else { name.trim().to_string() };
+    let token = random_hex(32);
+    let t = now();
+    s.conn.execute("INSERT INTO share_devices (name, token_hash, created_at, last_seen) VALUES (?1, ?2, ?3, ?3)", (&name, hash(&token), t))?;
+    Ok((token, Device { id: s.conn.last_insert_rowid(), name: Mutex::new(name), alive: AtomicBool::new(true), last_seen: AtomicI64::new(t) }))
 }
 
 pub fn list(s: &Store) -> Result<Value> {
