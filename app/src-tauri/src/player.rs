@@ -413,7 +413,12 @@ pub fn open_files(app: &AppHandle, mut paths: Vec<String>) -> Result<Value> {
         Some(first) if paths.len() == 1 || reads(first) => return open_uri(app, first),
         _ => {}
     }
-    paths.retain(|p| !reads(p));
+    // Subtitles and other files that came along (drag and drop has no filter) are nothing to play.
+    let first = paths[0].clone();
+    paths.retain(|p| std::path::Path::new(p).extension().is_some_and(|e| acgnm_core::parse::is_video_ext(&e.to_string_lossy())));
+    if paths.is_empty() {
+        return open_uri(app, &first);
+    }
     // The order the dialog gives depends on which file was clicked last.
     paths.sort_by(|a, b| acgnm_core::read::names::natural_cmp(a, b));
     let st = st(app);
@@ -458,8 +463,13 @@ pub fn stop(app: &AppHandle) -> Result<()> {
 }
 
 pub fn shutdown(app: &AppHandle) {
-    save_now(app);
-    *st(app).player.now.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let now = st(app).player.now.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(n) = now.filter(|n| n.loaded) {
+        // The window waits for this: a folder scan that has the library must not freeze it.
+        if let Some(s) = st(app).store_within(Duration::from_secs(2)) {
+            let _ = s.save_progress(n.media_id, n.position, n.duration);
+        }
+    }
     let m = st(app).player.mpv.lock().ok().and_then(|mut m| m.take());
     if let Some(m) = m {
         m.quit();

@@ -73,14 +73,8 @@ impl AppState {
     /// Let go of the library when the app exits, so that `library.db` alone is complete.
     pub fn close(&self) {
         self.share.stop();
-        let until = Instant::now() + Duration::from_secs(5);
-        loop {
-            match self.store.try_lock() {
-                Ok(mut s) => return log_err(db::close(&mut s.conn)),
-                Err(TryLockError::Poisoned(e)) => return log_err(db::close(&mut e.into_inner().conn)),
-                Err(TryLockError::WouldBlock) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
-                Err(TryLockError::WouldBlock) => break,
-            }
+        if let Some(mut s) = self.store_within(Duration::from_secs(5)) {
+            return log_err(db::close(&mut s.conn));
         }
         // A long folder scan has the library: put what is saved so far into the file without waiting for it.
         log_err(db::open_read_only(&self.paths.data_dir.join("library.db")).and_then(|mut c| db::close(&mut c)));
@@ -96,6 +90,19 @@ impl AppState {
             auto_status: s["library.autoStatus"].as_bool().unwrap_or(d.auto_status),
         };
         self.store().rules = rules;
+    }
+
+    /// The library, unless something long like a folder scan keeps it for more than `wait`.
+    pub fn store_within(&self, wait: Duration) -> Option<MutexGuard<'_, Store>> {
+        let until = Instant::now() + wait;
+        loop {
+            match self.store.try_lock() {
+                Ok(s) => return Some(s),
+                Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+                Err(TryLockError::WouldBlock) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+                Err(TryLockError::WouldBlock) => return None,
+            }
+        }
     }
 
     pub fn store(&self) -> MutexGuard<'_, Store> {
