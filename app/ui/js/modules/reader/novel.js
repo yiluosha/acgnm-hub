@@ -126,8 +126,11 @@ export function novelView(host) {
   function toBlock(i) {
     const els = marks();
     const el = els.find((e) => +e.dataset.i >= i) || els[els.length - 1];
-    if (!el) return toStart();
-    const row = (el.offsetParent ? el : el.closest('.rd-row')).getBoundingClientRect(), r = box();
+    if (el) toEl(el); else toStart();
+  }
+  const shown = (el) => (el.offsetParent ? el : el.closest('.rd-row'));
+  function toEl(el) {
+    const row = shown(el).getBoundingClientRect(), r = box();
     if (vertical()) root.scrollLeft += row.right - r.right + 36; else root.scrollTop += row.top - r.top - 36;
   }
   const max = () => (vertical() ? root.scrollWidth - root.clientWidth : root.scrollHeight - root.clientHeight);
@@ -210,11 +213,23 @@ export function novelView(host) {
       return null;
     },
     words: (i) => (art.querySelector(`.a [data-i="${i}"], .rd-text > [data-i="${i}"]`)?.textContent || '').trim().slice(0, 28),
-    goTo(i, flash = false) {
+    /** `other`: go to this paragraph of the other version, which stands next to `i`. */
+    goTo(i, flash = false, other = null) {
       i = Math.min(text.total - 1, Math.max(0, Math.round(i)));
       const k = chapterOf(i);
-      const mark = () => { if (!flash) return; const e = marks().find((x) => +x.dataset.i === i); if (e) { e.classList.add('found'); setTimeout(() => e.classList.remove('found'), 1600); } };
-      if (k === c && art.firstChild) { toBlock(i); report(); mark(); } else show(k, { at: i }).then(mark);
+      const mark = () => {
+        if (!flash) return;
+        let e = other != null ? art.querySelector(`.b [data-i="${other}"]`) : null;
+        // A file with both languages has one numbering for the two sides.
+        e ||= marks().find((x) => +x.dataset.i === i) || (host.pair() ? null : art.querySelector(`[data-i="${i}"]`));
+        if (!e) return;
+        if (root.dataset.bi === 'tap' && e.closest('.b')) e.closest('.rd-row').classList.add('open');
+        toEl(e);
+        e = shown(e);
+        e.classList.add('found');
+        setTimeout(() => e.classList.remove('found'), 1600);
+      };
+      if (k === c && art.firstChild) { toBlock(i); mark(); report(); } else show(k, { at: i }).then(mark);
     },
     openChapter: (k) => show(k),
     forward() {

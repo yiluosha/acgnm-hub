@@ -547,14 +547,22 @@ function bookmarkList(content) {
 function toc(content) {
   const res = h('div');
   const list = h('div');
+  let turn = 0;
   const search = debounce(async (q) => {
+    const my = ++turn;
     clear(res);
     list.classList.toggle('hidden', !!q.trim());
     if (!q.trim()) return;
     try {
-      const hits = await call('read.search', { mediaId: R.ctx.media.id, q });
-      res.append(h('div.rd-sec', hits.length ? `${hits.length}${hits.length >= 200 ? ' 以上' : ''} 處` : '找不到'));
-      hits.forEach((x) => res.append(h('div.rd-hit', { onclick: () => R.view.goTo(x.block, true) }, h('small', R.book.text.chapters[x.chapter]?.title || ''), x.text)));
+      // What is on the screen: the original, the translation or both.
+      const mediaId = R.ctx.media.id, m = R.pair ? opt('bilingual') || 'side' : 'a';
+      const found = await Promise.all([
+        m !== 'b' ? call('read.search', { mediaId, q }) : [],
+        m !== 'a' ? call('read.search', { mediaId, q, pairId: R.pair.id }).catch((e) => { toastErr(e); return []; }) : []]);
+      if (my !== turn) return;
+      const hits = found.flat().sort((a, b) => a.block - b.block);
+      res.append(h('div.rd-sec', hits.length ? `${hits.length}${found.some((x) => x.length >= 200) ? ' 以上' : ''} 處` : '找不到'));
+      hits.forEach((x) => res.append(h('div.rd-hit', { onclick: () => R.view.goTo(x.block, true, x.pair) }, h('small', R.book.text.chapters[x.chapter]?.title || ''), x.text)));
     } catch (e) { toastErr(e); }
   }, 220);
   const inp = h('input.input#rd-search', { placeholder: '在這本裡搜尋', oninput: (e) => search(e.target.value) });
