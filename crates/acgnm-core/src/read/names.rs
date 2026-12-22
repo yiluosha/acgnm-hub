@@ -14,11 +14,13 @@ pub struct BookName {
     pub author: Option<String>,
     pub volume: Option<f64>,
     pub chapter: Option<f64>,
+    /// The volume is only a number at the end ("作品 03", "03"), which in a volume's folder is a chapter.
+    pub bare: bool,
     /// "ja", "zh-Hant", "zh-Hans", "zh", "en".
     pub lang: Option<&'static str>,
 }
 
-const NUM: &str = r"(\d{1,4}(?:\.\d{1,2})?|[零〇一二三四五六七八九十百]{1,5})";
+const NUM: &str = r"(\d{1,4}(?:\.\d{1,2})?|[零〇一二三四五六七八九十百千]{1,8})";
 
 static VOL: Lazy<Vec<Regex>> = Lazy::new(|| {
     [
@@ -160,6 +162,7 @@ pub fn parse(name: &str, numbered: bool) -> BookName {
             let n = number(&c[1]);
             let rest = t[..c.get(0).unwrap().start()].trim_end_matches([' ', '-', '~', '.']).to_string();
             out.volume = n;
+            out.bare = true;
             t = rest;
         }
     }
@@ -186,6 +189,33 @@ pub fn parse(name: &str, numbered: bool) -> BookName {
         }
     }
     out
+}
+
+/// Which volume a folder holds: "第二卷", "作品名 Vol.2", "2巻", but not "第1-10巻" or "全10巻".
+static FOLDER_VOL: Lazy<Vec<Regex>> = Lazy::new(|| {
+    let mut v = VOL[..3].to_vec();
+    v.push(Regex::new(r"^\s*(\d{1,3})\s*(?:巻|卷|冊|册)").unwrap());
+    v
+});
+static MANY: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\d\s*[-~〜–～]\s*(?:第|vol\.?|v)?\s*\d|[全共]\s*\d").unwrap());
+static HALF: Lazy<Regex> = Lazy::new(|| Regex::new(r"^\s*[上中下](?:巻|卷|冊|册|集|部|篇)\s*$").unwrap());
+
+/// A folder for a part of the story that has volumes of its own: "第三部".
+pub fn is_arc(folder: &str) -> bool {
+    static RE: Lazy<Regex> = Lazy::new(|| Regex::new(&format!(r"第\s*{NUM}\s*[部集]")).unwrap());
+    RE.is_match(folder)
+}
+
+/// A folder's name. `volume` is set only when everything in it belongs to that one volume.
+pub fn folder(name: &str) -> BookName {
+    if HALF.is_match(name) {
+        let n = if name.contains('上') { 1.0 } else if name.contains('中') { 2.0 } else { 3.0 };
+        return BookName { volume: Some(n), ..Default::default() };
+    }
+    let mut b = parse(name, false);
+    let mut s: String = name.nfkc().collect::<String>().replace('_', " ");
+    b.volume = if b.chapter.is_some() || MANY.is_match(&s) { None } else { take(&mut s, &FOLDER_VOL) };
+    b
 }
 
 fn tidy(s: &str) -> String {
@@ -290,6 +320,10 @@ mod tests {
         assert_eq!(p("One Piece v105 (2023) (Digital)"), t("One Piece", Some(105.0), None));
         assert_eq!(p("Yotsuba&! Vol. 02"), t("Yotsuba&!", Some(2.0), None));
         assert_eq!(p("海賊王 第1100話"), t("海賊王", None, Some(1100.0)));
+        assert_eq!(p("海賊王 第九十九話"), t("海賊王", None, Some(99.0)));
+        assert_eq!(p("海賊王 第一百話"), t("海賊王", None, Some(100.0)));
+        assert_eq!(p("第一百二十三章"), t("", None, Some(123.0)));
+        assert_eq!(p("海賊王 第一千一百二十三話"), t("海賊王", None, Some(1123.0)));
         assert_eq!(p("Chapter 12.5"), t("", None, Some(12.5)));
         assert_eq!(p("第十二卷"), t("", Some(12.0), None));
         assert_eq!(p("第１巻"), t("", Some(1.0), None));
@@ -309,6 +343,28 @@ mod tests {
         assert!(parse("第1巻", false).says_nothing());
         assert!(!parse("日文補習班", false).says_nothing(), "{:?}", parse("日文補習班", false));
         assert_eq!(p("[作品名][03]"), t("作品名", Some(3.0), None));
+    }
+
+    #[test]
+    fn folders_of_one_volume() {
+        for (name, volume) in [
+            ("第二卷", Some(2.0)),
+            ("作品名 第十二卷", Some(12.0)),
+            ("Vol.02", Some(2.0)),
+            ("2巻", Some(2.0)),
+            ("上卷", Some(1.0)),
+            ("下巻", Some(3.0)),
+            ("第1-10巻", None),
+            ("作品名 v01-v10", None),
+            ("全10巻", None),
+            ("作品名 10巻", None),
+            ("第12話", None),
+            ("20世紀少年", None),
+        ] {
+            assert_eq!(folder(name).volume, volume, "{name}");
+        }
+        assert!(folder("上卷").says_nothing());
+        assert_eq!(folder("作品名 第二卷").title, "作品名");
     }
 
     #[test]

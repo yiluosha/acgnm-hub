@@ -336,7 +336,7 @@ fn chapter_pairs(fa: &[Feat], ca: &[Chapter], fb: &[Feat], cb: &[Chapter], ra: R
 
 fn chapter_number(title: &str) -> Option<u32> {
     static RE: once_cell::sync::Lazy<regex::Regex> =
-        once_cell::sync::Lazy::new(|| regex::Regex::new(r"(?i)第\s*([0-9零〇一二三四五六七八九十百]+)|(?:chapter|ch\.?)\s*(\d+)|^\s*([0-9]{1,3}|[一二三四五六七八九十]{1,3})(?:$|[\s.、:])").unwrap());
+        once_cell::sync::Lazy::new(|| regex::Regex::new(r"(?i)第\s*([0-9零〇一二三四五六七八九十百千]+)|(?:chapter|ch\.?)\s*(\d+)|^\s*([0-9]{1,3}|[一二三四五六七八九十]{1,3})(?:$|[\s.、:])").unwrap());
     let c = RE.captures(title)?;
     let s = c.get(1).or(c.get(2)).or(c.get(3))?.as_str();
     s.parse().ok().or_else(|| crate::parse::cn_num(s))
