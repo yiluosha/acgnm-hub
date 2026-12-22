@@ -6,6 +6,7 @@ import * as keys from '../shortcuts.js';
 import { rating, comments, commentBody, fmtClock } from '../components.js';
 import { router } from '../router.js';
 import { openBook } from './reader/index.js';
+import { introChapter, outroChapter, fmtSpeed } from '../playback.js';
 
 const S = {
   visible: false,
@@ -21,6 +22,9 @@ const S = {
   nextTimer: 0,
   work: null,
   skipShownFor: null,
+  askedAt: 0, loadedAt: -1, // when this file was asked for, and when mpv last finished opening one
+  exited: false, // mpv is gone (window closed, crash); play starts it again
+  subPos: null, subPosSet: null, // the user's sub-pos, and the one in effect
 };
 let el = {};
 
@@ -31,20 +35,16 @@ function pbtn(name, tip, onclick, extra = '') {
 
 export function isActive() { return S.visible; }
 
-export async function playMedia(mediaId, start) {
-  try {
-    const r = await call('player.play', { mediaId, start });
-    handleResult(r, start);
-  } catch (e) { toastErr(e); }
-}
-export async function openUri(uri) {
-  try { handleResult(await call('player.open', { uri })); } catch (e) { toastErr(e); }
-}
-export async function openFiles() {
-  try { const r = await call('player.openFiles'); if (r) handleResult(r); } catch (e) { toastErr(e); }
+export const playMedia = (mediaId, start) => open('player.play', { mediaId, start }, start);
+export const openUri = (uri) => open('player.open', { uri });
+export const openFiles = () => open('player.openFiles');
+
+async function open(method, args, start) {
+  const askedAt = performance.now();
+  try { const r = await call(method, args); if (r) handleResult(r, start, askedAt); } catch (e) { toastErr(e); }
 }
 
-function handleResult(r, start) {
+function handleResult(r, start, askedAt) {
   if (r.read) {
     if (S.visible) close();
     openBook(r.mediaId, { at: start });
@@ -58,16 +58,20 @@ function handleResult(r, start) {
     toast('已在官方網頁視窗開啟（巴哈姆特動畫瘋需在官方頁面觀看）。看完可在作品頁標記看過。');
     return;
   }
-  show(r.context);
+  S.askedAt = askedAt;
+  show(r.context, start);
 }
+/** mpv has opened the file on screen, so positions and chapters are its own. */
+const loaded = () => S.loadedAt >= S.askedAt;
 
-function show(ctx) {
-  clearTimeout(S.nextTimer);
+function show(ctx, start) {
+  hideNextCard();
   S.ctx = ctx;
-  S.pos = ctx.resumeAt || 0;
+  S.exited = false;
+  S.pos = start ?? ctx.resumeAt ?? 0;
   S.posAt = performance.now();
   S.props['eof-reached'] = false;
-  S.skipShownFor = null;
+  resetSkip();
   S.work = null;
   if (!S.visible) {
     S.visible = true;
@@ -76,7 +80,8 @@ function show(ctx) {
   }
   el.root.classList.toggle('external-video', !S.embedded);
   renderStatic();
-  if (ctx.resumeAt > 5) showResume(ctx.resumeAt);
+  if (start == null && ctx.resumeAt > 5) showResume(ctx.resumeAt);
+  else hideResume();
   call('window.setTitle', { title: `${ctx.displayTitle}${ctx.displaySubtitle ? ' — ' + ctx.displaySubtitle : ''}` }).catch(() => {});
   wake();
   if (S.side) renderSide();
@@ -85,13 +90,14 @@ function show(ctx) {
 
 export async function close() {
   if (!S.visible) return;
-  clearTimeout(S.nextTimer);
+  hideNextCard();
   S.visible = false;
   try { await call('player.stop'); } catch {}
   if (S.fullscreen) await setFullscreen(false);
   document.body.classList.remove('playing');
   el.root.hidden = true;
   closePop();
+  el.root.querySelector('.pl-quick-comment')?.remove();
   call('window.setTitle', { title: 'ACGNM Hub' }).catch(() => {});
   bus.emit('player-closed', S.ctx);
   router.refresh();
@@ -104,11 +110,15 @@ async function setFullscreen(on) {
 }
 
 // ── mpv bridge ──
-const cmd = (...args) => call('player.cmd', { args }).catch((e) => toastErr(e));
-const set = (name, value) => call('player.set', { name, value }).catch((e) => toastErr(e));
+const cmd = async (...args) => { if (!S.exited) return call('player.cmd', { args }).catch((e) => toastErr(e)); };
+const set = async (name, value) => {
+  if (S.exited) return osd('播放器已關閉，按播放重新開啟');
+  return call('player.set', { name, value }).catch((e) => toastErr(e));
+};
 function seekTo(t, exact = true) {
   const d = S.props.duration || S.ctx?.media?.duration || 0;
   t = Math.max(0, d ? Math.min(d - 0.2, t) : t);
+  hideNextCard();
   S.pos = t;
   S.posAt = performance.now();
   cmd('seek', t, exact ? 'absolute+exact' : 'absolute+keyframes');
@@ -122,14 +132,14 @@ function curTime() {
 }
 
 function onMpv(m) {
-  if (m.type === 'ready') { S.embedded = m.embedded; el.root?.classList.toggle('external-video', S.visible && !S.embedded); return; }
-  if (m.type === 'error') { toast('無法播放：' + m.message, { error: true }); return; }
-  if (m.type === 'exited') { if (S.visible) toast('播放器已關閉', { error: true }); return; }
+  if (m.type === 'ready') { S.embedded = m.embedded; el.root?.classList.toggle('external-video', S.visible && !S.embedded); readSubPos(); return; }
+  if (m.type === 'error') { hideResume(); toast('無法播放：' + m.message, { error: true }); return; }
+  if (m.type === 'exited') { onExited(); return; }
   if (m.type === 'eof') { onEof(); return; }
   if (m.type === 'action') { if (S.visible) keys.run('player', m.id); return; } // key pressed in the separate mpv window
   if (m.type === 'title') { if (S.visible && S.ctx.media.id === m.mediaId) { S.ctx.displayTitle = m.title; el.title.textContent = m.title; call('window.setTitle', { title: m.title }).catch(() => {}); } return; }
   if (m.type === 'event') {
-    if (m.name === 'file-loaded') { S.props['eof-reached'] = false; hideNextCard(); }
+    if (m.name === 'file-loaded') { S.props['eof-reached'] = false; S.exited = false; S.loadedAt = performance.now(); hideNextCard(); S.resumeCard?.countdown(); }
     if (m.name === 'seek' || m.name === 'playback-restart') { /* position arrives with time-pos */ }
     return;
   }
@@ -143,8 +153,40 @@ function onMpv(m) {
     case 'speed': updateSpeed(); break;
     case 'paused-for-cache': case 'seeking': updateBuffering(); break;
     case 'duration': case 'demuxer-cache-time': case 'chapter-list': case 'ab-loop-a': case 'ab-loop-b': renderSeekDecor(); break;
+    case 'eof-reached': if (!value) hideNextCard(); break; // went back to watch more
+    case 'sub-delay': case 'audio-delay': el.popSync?.(); break;
     case 'track-list': case 'sid': case 'aid': if (S.pop === 'subs' || S.pop === 'audio') renderPop(); break;
   }
+}
+
+/** The mpv window was closed, or mpv crashed. Everything stays on screen; play opens the file here again. */
+function onExited() {
+  S.pos = curTime();
+  Object.assign(S.props, { pause: true, 'paused-for-cache': false });
+  S.exited = true;
+  S.subPos = null;
+  hideNextCard();
+  hideResume();
+  updatePlayBtn();
+  updateBuffering();
+  if (S.visible) { toast('播放器已關閉，按播放可以從這裡繼續', { error: true }); wake(true); }
+}
+
+// Subtitles stay clear of the control bar while it shows. sub-pos moves SRT and ordinary ASS lines; ASS lines
+// with their own position (signs, effects) stay where they are.
+const CONTROLS_HEIGHT = 88;
+function readSubPos() {
+  S.subPos = null;
+  call('player.get', { name: 'sub-pos' }).then((v) => { if (typeof v === 'number') { S.subPos = S.subPosSet = v; placeSubs(); } }).catch(() => {});
+}
+function placeSubs() {
+  if (S.subPos == null || !S.embedded || S.exited) return;
+  const up = S.visible && !el.root.classList.contains('idle');
+  // Only ever up from the position in the user's own mpv options.
+  const pos = up ? Math.min(S.subPos, Math.max(0, Math.round(100 * (1 - CONTROLS_HEIGHT / window.innerHeight)))) : S.subPos;
+  if (pos === S.subPosSet) return;
+  S.subPosSet = pos;
+  call('player.set', { name: 'sub-pos', value: pos }).catch(() => {});
 }
 
 // ── layout ──
@@ -167,6 +209,7 @@ function build() {
     setFullscreen(!S.fullscreen);
   });
   root.addEventListener('mousemove', () => wake());
+  window.addEventListener('resize', placeSubs);
   root.addEventListener('wheel', (e) => {
     if (e.target.closest('.pl-side, .pl-pop, .pl-quick-comment')) return;
     if (app.settings['player.wheelVolume'] === false) return;
@@ -347,9 +390,9 @@ function updateVolume() {
 function updateSpeed() {
   if (!el.speedBtn) return;
   const s = S.props.speed ?? 1;
-  el.speedBtn.innerHTML = `${(+s).toFixed(1)}×<span class="tip">速度（Shift+. / Shift+,）</span>`;
+  el.speedBtn.innerHTML = `${fmtSpeed(s)}<span class="tip">速度（Shift+. / Shift+,）</span>`;
   el.speedBtn.classList.toggle('active', Math.abs(s - 1) > 0.001);
-  if (S.pop === 'speed') renderPop();
+  if (S.pop === 'speed') el.popSync?.();
 }
 function updateBuffering() {
   clear(el.center);
@@ -365,12 +408,17 @@ function osd(text, bar) {
 
 function wake(stay = false) {
   el.root?.classList.remove('idle');
+  placeSubs();
   clearTimeout(S.idleTimer);
   if (stay || S.props.pause || S.pop || S.side || app.settings['player.autoHideControls'] === false) return;
-  S.idleTimer = setTimeout(() => { if (!S.props.pause && !S.pop && !S.dragging) el.root.classList.add('idle'); }, 2600);
+  S.idleTimer = setTimeout(() => { if (!S.props.pause && !S.pop && !S.dragging) { el.root.classList.add('idle'); placeSubs(); } }, 2600);
 }
 
-function togglePause() { set('pause', !S.props.pause); }
+function togglePause() {
+  if (!S.exited) return set('pause', !S.props.pause);
+  const d = S.props.duration || S.ctx.media.duration;
+  return playMedia(S.ctx.media.id, d && S.pos > d - 1 ? 0 : S.pos);
+}
 function changeVolume(d) {
   const v = Math.max(0, Math.min(100, Math.round((S.props.volume ?? 80) + d)));
   if (S.props.mute) set('mute', false);
@@ -379,27 +427,25 @@ function changeVolume(d) {
 }
 function changeSpeed(d) {
   const max = app.settings['player.maxSpeed'] || 4;
-  const v = Math.round(Math.max(0.1, Math.min(max, (S.props.speed ?? 1) + d)) * 10) / 10;
+  const v = Math.round(Math.max(0.1, Math.min(max, (S.props.speed ?? 1) + d)) * 100) / 100;
   set('speed', v);
-  osd(`速度 ${v.toFixed(1)}×`);
+  osd(`速度 ${fmtSpeed(v)}`);
 }
 
 // ── skip intro / outro ──
 function introRange() {
   const s = S.ctx?.season;
   if (s?.skipIntroEnd != null) return [s.skipIntroStart ?? 0, s.skipIntroEnd];
-  const chs = S.props['chapter-list'] || [];
-  const i = chs.findIndex((c) => /^(op|opening|intro|オープニング|片頭|片头)\b/i.test(c.title || ''));
-  if (i >= 0) return [chs[i].time, chs[i + 1]?.time ?? chs[i].time + 90];
-  return null;
+  return introChapter(S.props['chapter-list'], S.props.duration);
 }
 function outroStart() {
   const s = S.ctx?.season;
   if (s?.skipOutroStart != null) return s.skipOutroStart;
-  const ch = (S.props['chapter-list'] || []).find((c) => /^(ed|ending|outro|エンディング|片尾)\b/i.test(c.title || ''));
-  return ch ? ch.time : null;
+  return outroChapter(S.props['chapter-list'], S.props.duration);
 }
+function resetSkip() { S.skipShownFor = null; clear(el.skip); }
 function checkSkip(t) {
+  if (!loaded()) return; // still the file before
   if (S.skipShownFor === 'done') return; // skipped to the end; nothing more to offer for this file
   const intro = introRange();
   const out = outroStart();
@@ -461,31 +507,45 @@ function onEof() {
   }
   wake(true);
 }
-function hideNextCard() { clearTimeout(S.nextTimer); clear(el.extra); }
+function hideNextCard() { clearTimeout(S.nextTimer); el.extra.querySelector('.pl-card')?.remove(); }
 function showResume(at) {
   const card = h('div.pl-resume', `從 ${fmtTime(at)} 繼續播放`, h('button.btn.sm', { onclick: () => { seekTo(0); card.remove(); } }, '從頭開始'));
+  // Seven seconds of the video itself: a stream can take longer than that to open.
+  card.countdown = () => setTimeout(() => card.remove(), 7000);
+  S.resumeCard = card;
   clear(el.extra).append(card);
-  setTimeout(() => card.remove(), 7000);
+  if (loaded()) card.countdown();
 }
+function hideResume() { S.resumeCard?.remove(); S.resumeCard = null; }
 
 // ── popovers ──
 function togglePop(name) { S.pop === name ? closePop() : ((S.pop = name), renderPop(), wake(true)); }
-function closePop() { S.pop = null; clear(el.popWrap); wake(); }
+function closePop() { S.pop = null; el.popSync = null; clear(el.popWrap); wake(); }
 function renderPop() {
   clear(el.popWrap);
+  el.popSync = null; // brings the open popover up to date without replacing what the mouse holds
   if (!S.pop) return;
   const box = h('div.pl-pop', { onclick: (e) => e.stopPropagation() });
   if (S.pop === 'speed') {
     const max = app.settings['player.maxSpeed'] || 4;
-    const s = S.props.speed ?? 1;
-    const big = h('div.speed-big', s.toFixed(1) + '×');
-    const r = h('input', { type: 'range', min: 0.1, max, step: 0.1, value: s });
-    rangeFill(r);
-    r.oninput = () => { rangeFill(r); big.textContent = (+r.value).toFixed(1) + '×'; set('speed', +r.value); };
+    const big = h('div.speed-big');
+    const r = h('input', { type: 'range', min: 0.1, max, step: 0.1 });
+    const presets = [0.5, 0.75, 1, 1.1, 1.2, 1.25, 1.3, 1.5, 1.75, 2].map((p) => [p, h('button', { onclick: () => set('speed', p) }, p + '×')]);
+    let held = false;
+    r.oninput = () => { held = true; rangeFill(r); big.textContent = fmtSpeed(r.value); set('speed', +r.value); };
+    r.onchange = r.onblur = () => { held = false; };
+    el.popSync = () => {
+      const s = S.props.speed ?? 1;
+      for (const [p, b] of presets) b.classList.toggle('active', Math.abs(p - s) < 0.001);
+      if (held) return;
+      big.textContent = fmtSpeed(s);
+      r.value = s;
+      rangeFill(r);
+    };
+    el.popSync();
     box.append(h('h4', '播放速度', h('span', '每格 0.1×')), big,
       h('div.speed-row', h('button.pbtn.text', { onclick: () => changeSpeed(-0.1), title: '−0.1×' }, '−'), r, h('button.pbtn.text', { onclick: () => changeSpeed(0.1), title: '+0.1×' }, '+')),
-      h('div.presets', [0.5, 0.75, 1, 1.1, 1.2, 1.25, 1.3, 1.5, 1.75, 2].map((p) =>
-        h('button' + (Math.abs(p - s) < 0.001 ? '.active' : ''), { onclick: () => set('speed', p) }, p + '×'))));
+      h('div.presets', presets.map(([, b]) => b)));
   } else if (S.pop === 'subs' || S.pop === 'audio') {
     const type = S.pop === 'subs' ? 'sub' : 'audio';
     const tracks = (S.props['track-list'] || []).filter((t) => t.type === type);
@@ -493,22 +553,41 @@ function renderPop() {
     box.append(h('h4', type === 'sub' ? '字幕' : '音軌'));
     if (type === 'sub') box.append(h('button.opt' + (cur === false || cur === 'no' ? '.active' : ''), { onclick: () => set('sid', 'no') }, '關閉'));
     for (const t of tracks) {
-      const label = t.title || (type === 'sub' ? `字幕 ${t.id}` : `音軌 ${t.id}`);
       box.append(h('button.opt' + (t.selected ? '.active' : ''), { onclick: () => set(type === 'sub' ? 'sid' : 'aid', t.id) },
-        h('span', label), h('span.lang', [t.lang, t.codec, t.external ? '外掛' : '', t.channels ? t.channels + 'ch' : ''].filter(Boolean).join(' · '))));
+        h('span', trackName(t)), h('span.lang', [t.lang, t.codec, t.external ? '外掛' : '', t.channels ? t.channels + 'ch' : ''].filter(Boolean).join(' · '))));
     }
     if (!tracks.length) box.append(h('div.opt', { style: { opacity: .6 } }, type === 'sub' ? '沒有字幕軌' : '沒有音軌'));
     if (type === 'sub') {
-      const delay = S.props['sub-delay'] || 0;
-      box.append(h('hr'),
-        h('div.nudge', '字幕延遲', h('span.spacer'), h('button', { onclick: () => cmd('add', 'sub-delay', -0.1) }, '−'), h('span.num', { style: { minWidth: '52px', textAlign: 'center' } }, (delay >= 0 ? '+' : '') + delay.toFixed(1) + 's'), h('button', { onclick: () => cmd('add', 'sub-delay', 0.1) }, '+')),
+      box.append(h('hr'), delayRow('字幕延遲', 'sub-delay', 0.1, 1),
         h('button.opt', { onclick: () => call('player.addSubtitle').catch(toastErr) }, '載入字幕檔…'));
     } else {
-      const delay = S.props['audio-delay'] || 0;
-      box.append(h('hr'), h('div.nudge', '音訊延遲', h('span.spacer'), h('button', { onclick: () => cmd('add', 'audio-delay', -0.05) }, '−'), h('span.num', { style: { minWidth: '52px', textAlign: 'center' } }, (delay >= 0 ? '+' : '') + delay.toFixed(2) + 's'), h('button', { onclick: () => cmd('add', 'audio-delay', 0.05) }, '+')));
+      box.append(h('hr'), delayRow('音訊延遲', 'audio-delay', 0.05, 2));
     }
   }
   el.popWrap.append(box);
+}
+function delayRow(label, prop, step, digits) {
+  const num = h('span.num', { style: { minWidth: '52px', textAlign: 'center' } });
+  el.popSync = () => { const v = Math.round((S.props[prop] || 0) * 1000) / 1000 || 0; num.textContent = (v >= 0 ? '+' : '') + v.toFixed(digits) + 's'; };
+  el.popSync();
+  return h('div.nudge', label, h('span.spacer'), h('button', { onclick: () => cmd('add', prop, -step) }, '−'), num, h('button', { onclick: () => cmd('add', prop, step) }, '+'));
+}
+const trackName = (t) => t.title || (t.type === 'sub' ? `字幕 ${t.id}` : `音軌 ${t.id}`);
+/** Next subtitle (關閉 comes after the last) or next audio track (never none). */
+function cycleTrack(type) {
+  const [prop, what] = type === 'sub' ? ['sid', '字幕'] : ['aid', '音軌'];
+  const tracks = (S.props['track-list'] || []).filter((t) => t.type === type && !(type === 'sub' && t.id === S.props['secondary-sid']));
+  let text = `沒有${what}軌`;
+  if (tracks.length) {
+    const i = tracks.findIndex((t) => t.id === S.props[prop]) + 1; // 0 when off
+    const t = tracks[i] || (type === 'audio' ? tracks[0] : null);
+    set(prop, t ? t.id : 'no');
+    S.props[prop] = t ? t.id : false; // for the next press, before mpv answers
+    text = t ? `${what}：${trackName(t)}${t.lang && t.lang !== t.title ? `（${t.lang}）` : ''}` : '字幕：關閉';
+    if (type === 'audio' && tracks.length === 1) text += ' · 只有這一條';
+  }
+  osd(text);
+  if (!S.embedded) cmd('show-text', text); // pressed in mpv's own window
 }
 
 function moreMenu(anchor) {
@@ -537,7 +616,7 @@ async function setSkip(field) {
   try {
     S.ctx.season = await call('seasons.update', { id: s.id, patch });
     osd(field ? '已儲存，整季都會套用' : '已清除');
-    S.skipShownFor = null;
+    resetSkip();
   } catch (e) { toastErr(e); }
 }
 async function screenshot() {
@@ -595,15 +674,16 @@ function renderSide() {
   }
 }
 
-async function quickComment() {
+function quickComment() {
+  const c = S.ctx; // the comment belongs to this video, even if another one starts before it is sent
   const t = curTime();
   const ta = h('textarea.textarea', { value: `@${fmtClock(t)} `, rows: 3 });
   const close = () => wrap.remove();
   const submit = async () => {
     try {
-      await call('comments.add', { type: S.ctx.targetType, id: S.ctx.targetId, body: ta.value });
-      S.ctx.marks = await call('timeline.marks', { mediaId: S.ctx.media.id });
-      renderSeekDecor();
+      await call('comments.add', { type: c.targetType, id: c.targetId, body: ta.value });
+      const marks = await call('timeline.marks', { mediaId: c.media.id });
+      if (S.ctx.media.id === c.media.id) { S.ctx.marks = marks; renderSeekDecor(); }
       S.reloadComments?.();
       osd('已留言');
       close();
@@ -615,7 +695,7 @@ async function quickComment() {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); }
   };
   const wrap = h('div.pl-quick-comment', { onclick: (e) => e.stopPropagation() },
-    h('div.muted', { style: { fontSize: '12px', marginBottom: '8px' } }, `在 ${fmtClock(t)} 留言 · 可改成 @${fmtClock(t)}-${fmtClock(t + 30)} 標記一段 · Enter 送出、Shift+Enter 換行`),
+    h('div.muted', { style: { fontSize: '12px', marginBottom: '8px' } }, `在 ${c.displaySubtitle || c.displayTitle} 的 ${fmtClock(t)} 留言 · 可改成 @${fmtClock(t)}-${fmtClock(t + 30)} 標記一段 · Enter 送出、Shift+Enter 換行`),
     ta, h('div.row', { style: { justifyContent: 'flex-end', marginTop: '8px' } }, h('button.btn.sm.ghost', { onclick: close }, '取消'), h('button.btn.sm.primary', { onclick: submit }, '留言')));
   el.root.querySelector('.pl-quick-comment')?.remove();
   el.root.append(wrap);
@@ -646,7 +726,7 @@ function registerKeys() {
   K('mute', () => { set('mute', !S.props.mute); osd(S.props.mute ? '取消靜音' : '靜音'); });
   K('speedUp', () => changeSpeed(0.1));
   K('speedDown', () => changeSpeed(-0.1));
-  K('speedReset', () => { set('speed', 1); osd('速度 1.0×'); });
+  K('speedReset', () => { set('speed', 1); osd(`速度 ${fmtSpeed(1)}`); });
   K('fullscreen', () => setFullscreen(!S.fullscreen));
   K('exit', () => {
     if (el.root.querySelector('.pl-quick-comment')) return el.root.querySelector('.pl-quick-comment').remove();
@@ -660,9 +740,9 @@ function registerKeys() {
   K('chapterNext', () => cmd('add', 'chapter', 1));
   K('chapterPrev', () => cmd('add', 'chapter', -1));
   K('skip', doSkip);
-  K('subCycle', () => { cmd('cycle', 'sub'); osd('切換字幕'); });
+  K('subCycle', () => cycleTrack('sub'));
   K('subToggle', () => { cmd('cycle', 'sub-visibility'); osd('字幕顯示切換'); });
-  K('audioCycle', () => { cmd('cycle', 'audio'); osd('切換音軌'); });
+  K('audioCycle', () => cycleTrack('audio'));
   K('subDelayMinus', () => { cmd('add', 'sub-delay', -0.1); osd('字幕 −0.1 秒'); });
   K('subDelayPlus', () => { cmd('add', 'sub-delay', 0.1); osd('字幕 +0.1 秒'); });
   K('abLoop', () => { cmd('ab-loop'); osd('A-B 循環'); });

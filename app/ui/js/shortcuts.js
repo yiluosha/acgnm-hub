@@ -136,11 +136,19 @@ let recorder = null;
 /** Hand every key press to `fn` instead of the shortcuts, until called again with null. */
 export function record(fn) { recorder = fn; }
 
+// Controls that aren't for typing keep only the keys that move them; the rest stay shortcuts.
+const OWN_KEYS = { range: /^(Arrow|Home|End|Page)/, checkbox: /^ $/ };
+
 export function install() {
+  // A slider or switch used with the mouse gives the keyboard back to the video or book.
+  window.addEventListener('pointerup', () => setTimeout(() => {
+    const a = document.activeElement;
+    if (a?.tagName === 'INPUT' && OWN_KEYS[a.type] && (playerActive() || readerActive())) a.blur();
+  }), true);
   window.addEventListener('keydown', (e) => {
     if (recorder) { e.preventDefault(); e.stopPropagation(); recorder(e); return; }
     const t = e.target;
-    const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
+    const typing = t && ((t.tagName === 'INPUT' && (OWN_KEYS[t.type]?.test(e.key) ?? true)) || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
     if (document.querySelector('#overlay-root .backdrop')) return; // dialogs handle their own keys
     if (e.key === 'Escape' && document.querySelector('#overlay-root .menu')) return; // closes the menu, not what's under it
     const combo = keyOf(e);

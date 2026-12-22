@@ -60,7 +60,7 @@ export async function renderHome(page) {
   if (d.inbox.length) {
     page.append(section('抓到的新集數', d.inbox.length, h('div', d.inbox.slice(0, 5).map((it) =>
       h('div.inbox-item', h('div', h('div', { style: { fontWeight: 600 } }, it.workTitle, ' ', h('span.badge.new', it.episode != null ? `第 ${it.episode} 集` : 'NEW')), h('div.muted.ellipsis', { style: { fontSize: '12px' } }, it.title)),
-        h('div.row', h('button.btn.sm.primary', { onclick: async () => { try { const r = await call('tracker.itemAction', { id: it.id, action: 'play' }); if (r?.context) router.refresh(); } catch (e) { toastErr(e); } }, html: icon('play') + '播放' }),
+        h('div.row', h('button.btn.sm.primary', { onclick: () => playFound(it), html: icon('play') + '播放' }),
           h('button.btn.sm', { onclick: () => router.go('tracker') }, '全部')))),
     ), h('button.btn.sm.ghost', { onclick: () => router.go('tracker') }, '查看全部')));
   }
@@ -70,6 +70,14 @@ export async function renderHome(page) {
     h('button.btn.sm.ghost', { onclick: () => router.go('library', { kind: null, status: 'inbox' }) }, '全部')));
   if (d.illustrations?.length) page.append(section('插畫', null, artRow(d.illustrations), h('button.btn.sm.ghost', { onclick: () => router.go('library', { kind: 'illustration' }) }, '全部')));
   if (d.recent.length) page.append(section('最近加入', null, grid(d.recent), h('button.btn.sm.ghost', { onclick: () => router.go('library') }, '整個作品庫')));
+}
+
+/** Put a found item in the library if it isn't there yet, and open it in the player. */
+async function playFound(it) {
+  try {
+    await playMedia(it.mediaId ?? await call('tracker.itemAction', { id: it.id, action: 'add' }));
+    router.refresh();
+  } catch (e) { toastErr(e); }
 }
 
 function grid(ws) {

@@ -65,7 +65,7 @@ function buildSidebar() {
   bus.on('route', (r) => {
     const key = r.name === 'library' && r.params.kind ? `library:${r.params.kind}` : r.name;
     nav.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.route === key));
-    document.getElementById('nav-back').style.visibility = router.canGoBack() ? 'visible' : 'hidden';
+    document.getElementById('nav-back').style.visibility = router.canGoBack() ? '' : 'hidden';
   });
   const refreshBadge = async () => {
     try {

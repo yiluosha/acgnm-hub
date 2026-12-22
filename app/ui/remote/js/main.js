@@ -40,7 +40,7 @@ function buildNav() {
   bus.on('route', (r) => {
     const key = r.name + (r.name === 'library' ? r.params.kind || '' : '');
     nav.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.key === key));
-    document.getElementById('nav-back').style.visibility = router.canGoBack() ? 'visible' : 'hidden';
+    document.getElementById('nav-back').style.visibility = router.canGoBack() ? '' : 'hidden';
   });
 }
 

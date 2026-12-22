@@ -8,6 +8,7 @@ import * as keys from '../shortcuts.js';
 import { rating, comments, fmtClock } from '../components.js';
 import { router } from '../router.js';
 import { parse, SubtitleView } from '../subs.js';
+import { introChapter, outroChapter, fmtSpeed } from '../playback.js';
 
 const S = { visible: false, ctx: null, info: null, work: null, side: null, pop: null, subs: [], subIndex: -1, token: 0, dragging: false, lastSave: 0, skipShown: null, speed: null };
 const el = {};
@@ -368,7 +369,7 @@ async function toggleFullscreen() {
 function osd(t) { clear(el.osd).append(h('div.pl-osd', t)); }
 
 function updatePlay() { el.playBtn.innerHTML = icon(video.paused ? 'play' : 'pause'); el.playBtn.setAttribute('aria-label', video.paused ? '播放' : '暫停'); }
-function updateSpeed() { const s = video.playbackRate; el.speedBtn.textContent = `${s.toFixed(s * 10 % 1 ? 2 : 1)}×`; el.speedBtn.classList.toggle('active', Math.abs(s - 1) > 0.001); if (S.pop === 'speed') renderPop(); }
+function updateSpeed() { const s = video.playbackRate; el.speedBtn.textContent = fmtSpeed(s); el.speedBtn.classList.toggle('active', Math.abs(s - 1) > 0.001); if (S.pop === 'speed') renderPop(); }
 function updateTime() {
   if (S.dragging) return;
   const d = duration(), t = S.startAt && video.readyState < 1 ? S.startAt : video.currentTime;
@@ -442,9 +443,8 @@ function wake(stay = false) {
 }
 
 // ── intro, outro, end ──
-const chapter = (re) => { const c = S.info?.chapters || []; const i = c.findIndex((x) => re.test(x.title || '')); return i < 0 ? null : [c[i].time, c[i + 1]?.time ?? c[i].time + 90]; };
-function introRange() { const s = S.ctx?.season; return s?.skipIntroEnd != null ? [s.skipIntroStart ?? 0, s.skipIntroEnd] : chapter(/^(op|opening|intro|オープニング|片頭|片头)(\b|$)/i); }
-function outroStart() { const s = S.ctx?.season; return s?.skipOutroStart ?? chapter(/^(ed|ending|outro|エンディング|片尾)(\b|$)/i)?.[0] ?? null; }
+function introRange() { const s = S.ctx?.season; return s?.skipIntroEnd != null ? [s.skipIntroStart ?? 0, s.skipIntroEnd] : introChapter(S.info?.chapters, duration()); }
+function outroStart() { const s = S.ctx?.season; return s?.skipOutroStart ?? outroChapter(S.info?.chapters, duration()); }
 function skipCheck() {
   const t = video.currentTime, i = introRange(), o = outroStart();
   const kind = i && t >= i[0] && t < i[1] - 1 ? 'intro' : o != null && t >= o && t < o + 120 && duration() - t > 3 ? 'outro' : null;
@@ -489,10 +489,10 @@ function renderPop() {
   const box = h('div.pl-pop');
   if (S.pop === 'speed') {
     const max = set('player.maxSpeed', 4), s = video.playbackRate;
-    const big = h('div.speed-big', s.toFixed(1) + '×');
+    const big = h('div.speed-big', fmtSpeed(s));
     const r = h('input', { type: 'range', min: 0.1, max, step: 0.1, value: s });
     rangeFill(r);
-    r.oninput = () => { rangeFill(r); big.textContent = (+r.value).toFixed(1) + '×'; };
+    r.oninput = () => { rangeFill(r); big.textContent = fmtSpeed(r.value); };
     r.onchange = () => setSpeed(+r.value);
     box.append(h('h4', '播放速度', h('span', '每格 0.1×')), big,
       h('div.speed-row', h('button.pbtn.text', { onclick: () => setSpeed(s - 0.1) }, '−'), r, h('button.pbtn.text', { onclick: () => setSpeed(s + 0.1) }, '+')),
@@ -583,7 +583,7 @@ function registerKeys() {
   const small = () => set('player.seekSmall', 5), large = () => set('player.seekLarge', 10);
   const by = (s) => { jump(s); osd(`${s > 0 ? '+' : '−'}${Math.abs(s)} 秒`); };
   const vol = (d) => { video.muted = false; video.volume = Math.max(0, Math.min(1, Math.round((video.volume + d) * 100) / 100)); osd(`音量 ${Math.round(video.volume * 100)}%`); };
-  const speed = (v) => { setSpeed(v); osd(`速度 ${video.playbackRate.toFixed(1)}×`); };
+  const speed = (v) => { setSpeed(v); osd(`速度 ${fmtSpeed(video.playbackRate)}`); };
   K('togglePause', togglePlay);
   K('seekBack', () => by(-small())); K('seekFwd', () => by(small()));
   K('seekBackLarge', () => by(-large())); K('seekFwdLarge', () => by(large()));
