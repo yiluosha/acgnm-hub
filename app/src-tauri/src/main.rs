@@ -61,14 +61,35 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { .. } = event {
-                if window.label() == "main" {
-                    player::shutdown(window.app_handle());
-                    window.app_handle().state::<AppState>().share.stop();
+            if window.label() != "main" {
+                return;
+            }
+            let app = window.app_handle();
+            match event {
+                tauri::WindowEvent::CloseRequested { .. } => {
+                    player::shutdown(app);
+                    app.state::<AppState>().share.stop();
+                    // Official pages have windows of their own, which would keep the app running unseen.
+                    for (label, w) in app.webview_windows() {
+                        if label != "main" {
+                            let _ = w.destroy();
+                        }
+                    }
                 }
+                tauri::WindowEvent::Destroyed => app.exit(0),
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![api]);
 
-    builder.run(tauri::generate_context!()).expect("error while running ACGNM Hub");
+    let app = builder.build(tauri::generate_context!()).expect("error while starting ACGNM Hub");
+    app.run(|app, event| {
+        // Every normal way out ends here; the process stops right after, without running destructors.
+        if let tauri::RunEvent::Exit = event {
+            if let Some(st) = app.try_state::<AppState>() {
+                player::shutdown(app);
+                st.close();
+            }
+        }
+    });
 }

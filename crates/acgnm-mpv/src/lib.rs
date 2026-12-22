@@ -342,4 +342,56 @@ mod tests {
         mpv.quit();
         assert!(!mpv.is_alive());
     }
+
+    /// What the app counts on when it plays an address or shows mpv's own window. Needs `mpv` on PATH too.
+    #[test]
+    fn header_lists_titles_and_window_keys() {
+        if Command::new("mpv").arg("--version").output().is_err() {
+            eprintln!("mpv not installed, skipping");
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let conf = concat!(env!("CARGO_MANIFEST_DIR"), "/../../player/input.conf");
+        let mpv = Mpv::spawn(
+            Options {
+                mpv_path: "mpv".into(),
+                extra_args: vec!["--vo=null".into(), "--ao=null".into(), "--profile=default".into(), format!("--input-conf={conf}")],
+                ..Default::default()
+            },
+            move |e| {
+                let _ = tx.send(e);
+            },
+        )
+        .unwrap();
+        // A list keeps commas inside a header.
+        let headers = json!(["User-Agent: Mozilla/5.0 (KHTML, like Gecko)", "Referer: https://a.example/"]);
+        mpv.set_property("http-header-fields", headers.clone()).unwrap();
+        assert_eq!(mpv.get_property("http-header-fields").unwrap(), headers);
+        mpv.set_property("http-header-fields", json!([])).unwrap();
+        assert_eq!(mpv.get_property("http-header-fields").unwrap(), json!([]));
+
+        let wait = |f: &dyn Fn(&Event) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if rx.recv_timeout(Duration::from_millis(200)).is_ok_and(|e| f(&e)) {
+                    return true;
+                }
+            }
+            false
+        };
+        // Forcing no title shows the file's own again, from the next file on.
+        for (forced, shown) in [("forced", "forced"), ("", "sample.mp4")] {
+            mpv.set_property("force-media-title", json!(forced)).unwrap();
+            mpv.command(json!(["loadfile", concat!(env!("CARGO_MANIFEST_DIR"), "/../acgnm-core/tests/data/sample.mp4"), "replace"])).unwrap();
+            assert!(wait(&|e| matches!(e, Event::Event { name, .. } if name == "file-loaded")));
+            assert_eq!(mpv.get_property("media-title").unwrap(), json!(shown));
+        }
+        assert_eq!(mpv.get_property("filename").unwrap(), json!("sample.mp4"));
+
+        for (key, id) in [("N", "nextEp"), ("P", "prevEp"), ("ENTER", "skip"), ("n", "comment"), ("e", "panelEpisodes"), ("C", "panelComments")] {
+            mpv.command(json!(["keypress", key])).unwrap();
+            assert!(wait(&|e| matches!(e, Event::Event { name, data } if name == "client-message" && data["args"] == json!(["acgnm", id]))), "{key}");
+        }
+        mpv.quit();
+    }
 }

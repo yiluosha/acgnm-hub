@@ -4,7 +4,8 @@ use acgnm_core::{db, Store};
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, TryLockError};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 
 pub struct Paths {
@@ -47,7 +48,7 @@ impl AppState {
         if let Some(r) = &resource_dir {
             plugin_dirs.push(r.join("plugins"));
         }
-        plugin_dirs.dedup();
+        let plugin_dirs = acgnm_core::paths::unique(plugin_dirs); // the resource folder is the program folder on Windows
         let videos = app.path().video_dir().unwrap_or_else(|_| data_dir.clone());
         let paths = Paths {
             covers_dir,
@@ -67,6 +68,22 @@ impl AppState {
         let st = AppState { store, share, shelf, providers: RwLock::new(Arc::new(providers)), paths, player: Default::default() };
         st.apply_rules();
         Ok(st)
+    }
+
+    /// Let go of the library when the app exits, so that `library.db` alone is complete.
+    pub fn close(&self) {
+        self.share.stop();
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.store.try_lock() {
+                Ok(mut s) => return log_err(db::close(&mut s.conn)),
+                Err(TryLockError::Poisoned(e)) => return log_err(db::close(&mut e.into_inner().conn)),
+                Err(TryLockError::WouldBlock) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+                Err(TryLockError::WouldBlock) => break,
+            }
+        }
+        // A long folder scan has the library: put what is saved so far into the file without waiting for it.
+        log_err(db::open_read_only(&self.paths.data_dir.join("library.db")).and_then(|mut c| db::close(&mut c)));
     }
 
     /// Copy the settings that change library behaviour into the store.
@@ -98,13 +115,7 @@ impl AppState {
 
     pub fn settings(&self) -> Value {
         let stored = self.store().all_settings().unwrap_or_default();
-        let mut s = default_settings(&self.paths);
-        if let Value::Object(m) = &mut s {
-            for (k, v) in stored {
-                m.insert(k, v);
-            }
-        }
-        s
+        acgnm_core::settings::merge(default_settings(&self.paths), stored)
     }
 
     /// Scan options from settings.
@@ -119,6 +130,12 @@ impl AppState {
 
     pub fn setting(&self, key: &str) -> Value {
         self.settings().get(key).cloned().unwrap_or(Value::Null)
+    }
+}
+
+fn log_err(r: Result<()>) {
+    if let Err(e) = r {
+        log::warn!("closing the library failed: {e:#}");
     }
 }
 
@@ -242,8 +259,9 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() + 0 && i + 2 <= b.len() - 1 {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+        if b[i] == b'%' {
+            // By bytes: cutting the text there could split a character.
+            if let Some(v) = b.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok()) {
                 out.push(v);
                 i += 3;
                 continue;

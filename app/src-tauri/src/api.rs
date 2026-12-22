@@ -5,6 +5,7 @@ use crate::state::AppState;
 use crate::{meta, player, share, tracker_task};
 use acgnm_core::api::{arg, opt, v};
 use acgnm_core::model::WorkPatch;
+use acgnm_core::provider::normalize_input;
 use acgnm_core::read::{self, links, scan::ReadFolder};
 use acgnm_core::scan::scan_with;
 use acgnm_core::tracker::Subscription;
@@ -160,9 +161,9 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
                 let season = s.get_episode(ep)?.season_id;
                 s.get_work(s.get_season(season)?.work_id)?.kind
             };
-            let given = opt::<String>(a, "uri")?;
+            let given = opt::<String>(a, "uri")?.map(|u| normalize_input(&u)).transpose()?;
             let reading = matches!(kind.as_str(), "comic" | "novel" | "illustration");
-            if let Some(u) = given.as_deref().filter(|u| u.trim().starts_with("http") && (reading || links::is_reading_site(u.trim()))) {
+            if let Some(u) = given.as_deref().filter(|u| u.starts_with("http") && (reading || links::is_reading_site(u))) {
                 return links::add(&st.store(), &json!({ "url": u, "episodeId": ep }));
             }
             if reading {
@@ -172,10 +173,10 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
                     _ => ("圖片", IMAGE_FILTER),
                 };
                 let path = match given {
-                    Some(u) => Some(PathBuf::from(u.trim())),
+                    Some(u) => Some(PathBuf::from(u)),
                     None => app.dialog().file().add_filter(name, ext).blocking_pick_file().and_then(|p| p.into_path().ok()),
                 };
-                let Some(path) = path else { return ok() };
+                let Some(path) = path.map(|p| acgnm_core::paths::canonical(&p)) else { return ok() };
                 let format = read::format_of(&path).filter(|_| path.exists()).ok_or_else(|| anyhow!("Reader 打不開這個檔案"))?;
                 // Looking into the file takes a moment: before the library is locked.
                 let lang = if kind == "novel" { read::scan::language(&path) } else { None };
@@ -187,16 +188,16 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
                 s.add_version(ep, m.id)?;
                 return v(s.get_media(m.id)?);
             }
-            let uri: String = match opt::<String>(a, "uri")? {
+            let uri: String = match given {
                 Some(u) => u,
                 None => match app.dialog().file().add_filter("影片", VIDEO_FILTER).blocking_pick_file().and_then(|p| p.into_path().ok()) {
-                    Some(p) => p.to_string_lossy().into_owned(),
+                    Some(p) => acgnm_core::paths::canonical(&p).to_string_lossy().into_owned(),
                     None => return ok(),
                 },
             };
             let provider = st.providers().for_url(&uri)?.info().id;
             let s = st.store();
-            let m = s.get_or_create_media(&provider, uri.trim(), "")?;
+            let m = s.get_or_create_media(&provider, &uri, "")?;
             s.attach_media(m.id, Some(ep))?;
             v(m)
         }
@@ -207,26 +208,14 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
         "player.openFiles" => {
             let files = app.dialog().file().set_title("開啟檔案").add_filter("影片、漫畫、小說、插畫", &VIDEO_FILTER.iter().chain(PAGES_FILTER).chain(TEXT_FILTER).chain(IMAGE_FILTER).copied().collect::<Vec<_>>()).blocking_pick_files().unwrap_or_default();
             let paths: Vec<String> = files.into_iter().filter_map(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned()).collect();
-            match paths.first() {
-                Some(first) => {
-                    let r = player::open_uri(app, first)?;
-                    if r["read"].as_bool() == Some(true) {
-                        return Ok(r);
-                    }
-                    for p in &paths[1..] {
-                        let _ = player::command(app, json!(["loadfile", p, "append"]));
-                    }
-                    Ok(r)
-                }
-                None => ok(),
-            }
+            player::open_files(app, paths)
         }
         "player.cmd" => player::command(app, a["args"].clone()),
         "player.set" => {
             player::set(app, &arg::<String>(a, "name")?, a["value"].clone())?;
             ok()
         }
-        "player.get" => player::ensure_mpv(app)?.get_property(&arg::<String>(a, "name")?),
+        "player.get" => player::running(app)?.get_property(&arg::<String>(a, "name")?),
         "player.stop" => {
             player::stop(app)?;
             ok()

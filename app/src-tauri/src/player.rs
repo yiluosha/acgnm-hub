@@ -2,6 +2,7 @@ use crate::state::AppState;
 use acgnm_mpv::{find_mpv, Event, Mpv, Options};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -10,7 +11,11 @@ use tauri::{AppHandle, Emitter, Manager};
 pub struct PlayerState {
     pub mpv: Mutex<Option<Arc<Mpv>>>,
     pub now: Mutex<Option<NowPlaying>>,
+    /// Videos opened together, in order: 上一集 and 下一集 move through them. Empty otherwise.
+    queue: Mutex<Vec<i64>>,
     spawn_lock: Mutex<()>,
+    /// Counts mpv processes, so the last words of an old one aren't taken for the current one's.
+    spawned: AtomicU64,
     web_windows: Mutex<u32>,
     /// Main window handle mpv is embedded in (Windows), 0 when not embedded.
     #[allow(dead_code)]
@@ -24,6 +29,10 @@ pub struct NowPlaying {
     pub duration: Option<f64>,
     pub last_saved: Instant,
     pub loaded: bool,
+    /// False for an address without a known title: mpv finds out when it loads.
+    pub titled: bool,
+    pub prev: Option<i64>,
+    pub next: Option<i64>,
 }
 
 pub const OBSERVED: &[&str] = &[
@@ -65,6 +74,11 @@ fn emit(app: &AppHandle, payload: Value) {
 
 pub fn current_mpv(app: &AppHandle) -> Option<Arc<Mpv>> {
     st(app).player.mpv.lock().ok().and_then(|m| m.clone()).filter(|m| m.is_alive())
+}
+
+/// mpv for a command about what is playing. Never starts one: it would have nothing to play.
+pub fn running(app: &AppHandle) -> Result<Arc<Mpv>> {
+    current_mpv(app).ok_or_else(|| anyhow!("播放器沒有在播放"))
 }
 
 pub fn ensure_mpv(app: &AppHandle) -> Result<Arc<Mpv>> {
@@ -112,7 +126,13 @@ pub fn ensure_mpv(app: &AppHandle) -> Result<Arc<Mpv>> {
     };
     let h = app.clone();
     let last_tick = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
-    let mpv = Mpv::spawn(opts, move |ev| on_event(&h, &last_tick, ev)).map_err(|e| {
+    let id = state.player.spawned.fetch_add(1, Ordering::SeqCst) + 1;
+    let mpv = Mpv::spawn(opts, move |ev| {
+        if st(&h).player.spawned.load(Ordering::SeqCst) == id {
+            on_event(&h, &last_tick, ev)
+        }
+    })
+    .map_err(|e| {
         anyhow!("{e:#}\n找不到或無法啟動 mpv。請確認 mpv.exe 在程式資料夾的 bin\\ 裡（安裝包內建），或已加入 PATH。")
     })?;
     let mpv = Arc::new(mpv);
@@ -159,18 +179,19 @@ fn on_event(app: &AppHandle, last_tick: &Mutex<Instant>, ev: Event) {
                     save_now(app);
                     emit(app, json!({ "type": "eof" }));
                 }
-                "media-title" => {
-                    let st = st(app);
-                    let now = st.player.now.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    if let (Some(n), Some(t)) = (now, value.as_str()) {
-                        let _ = st.store().update_media_meta(n.media_id, Some(t), None);
-                    }
-                }
+                "media-title" => learn_title(app, &value),
                 _ => {}
             }
             emit(app, json!({ "type": "prop", "name": name, "value": value }));
         }
         Event::Event { name, data } => {
+            if name == "client-message" {
+                // Keys of the separate window that the app answers, see player/input.conf.
+                if let (Some("acgnm"), Some(id)) = (data["args"][0].as_str(), data["args"][1].as_str()) {
+                    window_key(app, id);
+                }
+                return;
+            }
             if name == "file-loaded" {
                 // `start` is a global option; clear it so the next file doesn't inherit the resume point.
                 if let Some(m) = current_mpv(app) {
@@ -178,6 +199,9 @@ fn on_event(app: &AppHandle, last_tick: &Mutex<Instant>, ev: Event) {
                 }
                 if let Some(n) = st(app).player.now.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                     n.loaded = true;
+                }
+                if let Some(t) = current_mpv(app).and_then(|m| m.get_property("media-title").ok()) {
+                    learn_title(app, &t);
                 }
             }
             if name == "end-file" {
@@ -192,12 +216,61 @@ fn on_event(app: &AppHandle, last_tick: &Mutex<Instant>, ev: Event) {
         }
         Event::Exited => {
             save_now(app);
-            if let Ok(mut m) = st(app).player.mpv.lock() {
-                *m = None;
-            }
+            let st = st(app);
+            *st.player.now.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let old = st.player.mpv.lock().unwrap_or_else(|e| e.into_inner()).take();
+            drop(old); // after the lock: this waits for the process to end
             emit(app, json!({ "type": "exited" }));
         }
     }
+}
+
+/// The title yt-dlp or the stream itself gives an address that had none.
+fn learn_title(app: &AppHandle, title: &Value) {
+    let st = st(app);
+    let id = match st.player.now.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        Some(n) if n.loaded && !n.titled => n.media_id,
+        _ => return,
+    };
+    let Some(title) = title.as_str().filter(|t| !t.is_empty()) else { return };
+    // Without a title mpv shows the end of the address.
+    let name = current_mpv(app).and_then(|m| m.get_property("filename").ok());
+    if name.as_ref().and_then(Value::as_str) == Some(title) {
+        return;
+    }
+    if let Some(n) = st.player.now.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|n| n.media_id == id) {
+        n.titled = true;
+    }
+    let _ = st.store().update_media_meta(id, Some(title), None);
+    emit(app, json!({ "type": "title", "mediaId": id, "title": title }));
+}
+
+/// A key pressed in mpv's own window whose action belongs to the app: an action id of the UI's shortcuts.
+fn window_key(app: &AppHandle, id: &str) {
+    let now = st(app).player.now.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(now) = now else { return };
+    let none = match id {
+        "nextEp" if now.next.is_none() => Some("沒有下一集"),
+        "prevEp" if now.prev.is_none() => Some("沒有上一集"),
+        _ => None,
+    };
+    if let Some(text) = none {
+        let _ = running(app).and_then(|m| m.command(json!(["show-text", text])));
+        return;
+    }
+    if matches!(id, "comment" | "panelEpisodes" | "panelComments") {
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.unminimize();
+            let _ = w.set_focus();
+        }
+    }
+    emit(app, json!({ "type": "action", "id": id }));
+}
+
+/// The videos before and after `id` among those opened together; None if it isn't one of them.
+fn neighbours(queue: &[i64], id: i64) -> Option<(Option<i64>, Option<i64>)> {
+    let i = queue.iter().position(|q| *q == id)?;
+    Some((i.checked_sub(1).map(|p| queue[p]), queue.get(i + 1).copied()))
 }
 
 fn track_position(app: &AppHandle, pos: f64) {
@@ -245,6 +318,13 @@ pub fn play(app: &AppHandle, media_id: i64, start_at: Option<f64>) -> Result<Val
     save_now(app);
     let st = st(app);
     let mut ctx = st.store().play_context(media_id)?;
+    {
+        let mut queue = st.player.queue.lock().unwrap_or_else(|e| e.into_inner());
+        match neighbours(&queue, media_id) {
+            Some(n) => (ctx.prev_media_id, ctx.next_media_id) = n,
+            None => queue.clear(),
+        }
+    }
     if ctx.media.source == acgnm_core::read::links::SOURCE {
         open_web_window(app, &ctx.media.uri, &ctx.display_title)?;
         return Ok(json!({ "external": true, "context": ctx }));
@@ -266,20 +346,32 @@ pub fn play(app: &AppHandle, media_id: i64, start_at: Option<f64>) -> Result<Val
     let mpv = ensure_mpv(app)?;
     let settings = st.settings();
     let resume = settings["player.resume"].as_bool().unwrap_or(true);
-    let start = start_at.unwrap_or(if resume { ctx.resume_at } else { 0.0 });
-    if !resume && start_at.is_none() {
-        ctx.resume_at = 0.0;
+    let start = start_at.unwrap_or(if resume { ctx.resume_at } else { 0.0 }).max(0.0);
+    ctx.resume_at = start; // the UI shows where it really starts
+    let mut titled = true;
+    if ctx.work.is_none() && ctx.media.source != "local" && (ctx.media.title.is_empty() || ctx.media.title == acgnm_core::library::file_name(&ctx.media.uri)) {
+        titled = !playable.title.is_empty();
+        if titled {
+            let _ = st.store().update_media_meta(media_id, Some(&playable.title), None);
+            ctx.display_title = playable.title.clone();
+        }
     }
     if !settings["player.rememberSpeed"].as_bool().unwrap_or(true) {
         let _ = mpv.set_property("speed", json!(settings["player.defaultSpeed"].as_f64().unwrap_or(1.0)));
     }
     *st.player.now.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some(NowPlaying { media_id, position: start, duration: ctx.media.duration, last_saved: Instant::now(), loaded: false });
+        Some(NowPlaying { media_id, position: start, duration: ctx.media.duration, last_saved: Instant::now(), loaded: false, titled, prev: ctx.prev_media_id, next: ctx.next_media_id });
     mpv.set_property("start", json!(if start > 0.5 { format!("{start:.3}") } else { "none".into() }))?;
-    let title = if ctx.display_subtitle.is_empty() { ctx.display_title.clone() } else { format!("{} — {}", ctx.display_title, ctx.display_subtitle) };
+    // yt-dlp's title is only used when none is forced.
+    let title = match (titled, ctx.display_subtitle.is_empty()) {
+        (false, _) => String::new(),
+        (_, true) => ctx.display_title.clone(),
+        _ => format!("{} — {}", ctx.display_title, ctx.display_subtitle),
+    };
     let _ = mpv.set_property("force-media-title", json!(title));
+    // As a list: in a single string mpv would split at every comma, and User-Agents have some.
     let headers: Vec<String> = playable.headers.iter().map(|(k, v)| format!("{k}: {v}")).collect();
-    let _ = mpv.set_property("http-header-fields", json!(headers.join(",")));
+    let _ = mpv.set_property("http-header-fields", json!(headers));
     mpv.command(json!(["loadfile", playable.uri, "replace"]))?;
     #[cfg(windows)]
     tame_video_window(app);
@@ -295,28 +387,46 @@ pub fn play(app: &AppHandle, media_id: i64, start_at: Option<f64>) -> Result<Val
 /// Open a path or URL that may not be in the library yet.
 pub fn open_uri(app: &AppHandle, uri: &str) -> Result<Value> {
     let st = st(app);
-    let uri = uri.trim();
-    if acgnm_core::read::links::is_reading_site(uri) {
-        open_web_window(app, uri, &acgnm_core::read::links::site(uri))?;
+    let uri = acgnm_core::provider::normalize_input(uri)?;
+    if acgnm_core::read::links::is_reading_site(&uri) {
+        open_web_window(app, &uri, &acgnm_core::read::links::site(&uri))?;
         return Ok(json!({ "external": true, "web": true }));
     }
-    let providers = st.providers();
-    let p = providers.for_url(uri)?;
-    let id = p.info().id;
-    let (source, norm) = if id == "local" {
-        let path = std::path::Path::new(uri.strip_prefix("file://").unwrap_or(uri));
-        let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let s = abs.to_string_lossy().trim_start_matches(r"\\?\").to_string();
-        if let Some(format) = acgnm_core::read::format_of(std::path::Path::new(&s)) {
-            let m = st.store().reading_media(std::path::Path::new(&s), format)?;
+    let source = st.providers().for_url(&uri)?.info().id;
+    if source == "local" {
+        let path = std::path::Path::new(&uri);
+        if let Some(format) = acgnm_core::read::format_of(path) {
+            let m = st.store().reading_media(path, format)?;
             return Ok(json!({ "read": true, "mediaId": m.id }));
         }
-        ("local".to_string(), s)
-    } else {
-        (id, uri.to_string())
-    };
-    let media = st.store().get_or_create_media(&source, &norm, "")?;
+    }
+    let media = st.store().get_or_create_media(&source, &uri, "")?;
     play(app, media.id, None)
+}
+
+/// Open files picked together. Videos play one after another, each with its own place in the library; a comic,
+/// novel or picture opens alone.
+pub fn open_files(app: &AppHandle, mut paths: Vec<String>) -> Result<Value> {
+    let reads = |p: &String| acgnm_core::read::format_of(std::path::Path::new(p)).is_some();
+    match paths.first() {
+        None => return Ok(Value::Null),
+        Some(first) if paths.len() == 1 || reads(first) => return open_uri(app, first),
+        _ => {}
+    }
+    paths.retain(|p| !reads(p));
+    // The order the dialog gives depends on which file was clicked last.
+    paths.sort_by(|a, b| acgnm_core::read::names::natural_cmp(a, b));
+    let st = st(app);
+    let mut queue: Vec<i64> = vec![];
+    for p in &paths {
+        let id = st.store().get_or_create_media("local", &acgnm_core::provider::normalize_input(p)?, "")?.id;
+        if !queue.contains(&id) {
+            queue.push(id);
+        }
+    }
+    let first = queue[0];
+    *st.player.queue.lock().unwrap_or_else(|e| e.into_inner()) = queue;
+    play(app, first, None)
 }
 
 pub fn open_web_window(app: &AppHandle, url: &str, title: &str) -> Result<()> {
@@ -340,6 +450,7 @@ pub fn open_web_window(app: &AppHandle, url: &str, title: &str) -> Result<()> {
 pub fn stop(app: &AppHandle) -> Result<()> {
     save_now(app);
     *st(app).player.now.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    st(app).player.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
     if let Some(m) = current_mpv(app) {
         m.command(json!(["stop"]))?;
     }
@@ -348,6 +459,7 @@ pub fn stop(app: &AppHandle) -> Result<()> {
 
 pub fn shutdown(app: &AppHandle) {
     save_now(app);
+    *st(app).player.now.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let m = st(app).player.mpv.lock().ok().and_then(|mut m| m.take());
     if let Some(m) = m {
         m.quit();
@@ -356,7 +468,6 @@ pub fn shutdown(app: &AppHandle) {
 
 /// Property writes with app-level guarantees (volume 0–100, speed steps of 0.01, ≥ 0.1).
 pub fn set(app: &AppHandle, name: &str, value: Value) -> Result<()> {
-    let mpv = ensure_mpv(app)?;
     let st = st(app);
     let value = match name {
         "volume" => {
@@ -365,14 +476,29 @@ pub fn set(app: &AppHandle, name: &str, value: Value) -> Result<()> {
             json!(v)
         }
         "speed" => {
-            let max = st.setting("player.maxSpeed").as_f64().unwrap_or(4.0);
+            let max = st.setting("player.maxSpeed").as_f64().unwrap_or(4.0).max(0.1);
             json!(((value.as_f64().unwrap_or(1.0) * 100.0).round() / 100.0).clamp(0.1, max))
         }
         _ => value,
     };
-    mpv.set_property(name, value)
+    running(app)?.set_property(name, value)
 }
 
 pub fn command(app: &AppHandle, args: Value) -> Result<Value> {
-    ensure_mpv(app)?.command(args)
+    running(app)?.command(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_opened_together_follow_each_other() {
+        let q = [7, 3, 9];
+        assert_eq!(neighbours(&q, 7), Some((None, Some(3))));
+        assert_eq!(neighbours(&q, 3), Some((Some(7), Some(9))));
+        assert_eq!(neighbours(&q, 9), Some((Some(3), None)));
+        assert_eq!(neighbours(&q, 1), None);
+        assert_eq!(neighbours(&[], 1), None);
+    }
 }

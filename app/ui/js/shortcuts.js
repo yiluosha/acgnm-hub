@@ -111,6 +111,7 @@ export const prettyKey = (k) =>
 export const SCOPES = { player: '播放時', reader: '閱讀時', global: '全域' };
 const handlers = { global: new Map(), player: new Map(), reader: new Map() };
 export function on(scope, id, fn) { handlers[scope].set(id, fn); }
+export function run(scope, id) { handlers[scope].get(id)?.(); }
 
 let playerActive = () => false;
 export function setPlayerActive(fn) { playerActive = fn; }

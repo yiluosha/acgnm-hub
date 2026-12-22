@@ -7,10 +7,12 @@ pub mod db;
 pub mod library;
 pub mod model;
 pub mod parse;
+pub mod paths;
 pub mod probe;
 pub mod provider;
 pub mod read;
 pub mod scan;
+pub mod settings;
 pub mod sync;
 pub mod tracker;
 
