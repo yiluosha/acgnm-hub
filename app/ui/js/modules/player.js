@@ -24,6 +24,7 @@ const S = {
   skipShownFor: null,
   askedAt: 0, loadedAt: -1, // when this file was asked for, and when mpv last finished opening one
   exited: false, // mpv is gone (window closed, crash); play starts it again
+  subPos: null, subPosSet: null, // the user's sub-pos, and the one in effect
 };
 let el = {};
 
@@ -131,7 +132,7 @@ function curTime() {
 }
 
 function onMpv(m) {
-  if (m.type === 'ready') { S.embedded = m.embedded; el.root?.classList.toggle('external-video', S.visible && !S.embedded); return; }
+  if (m.type === 'ready') { S.embedded = m.embedded; el.root?.classList.toggle('external-video', S.visible && !S.embedded); readSubPos(); return; }
   if (m.type === 'error') { hideResume(); toast('無法播放：' + m.message, { error: true }); return; }
   if (m.type === 'exited') { onExited(); return; }
   if (m.type === 'eof') { onEof(); return; }
@@ -169,6 +170,23 @@ function onExited() {
   if (S.visible) { toast('播放器已關閉，按播放可以從這裡繼續', { error: true }); wake(true); }
 }
 
+// Subtitles stay clear of the control bar while it shows. sub-pos moves SRT and ordinary ASS lines; ASS lines
+// with their own position (signs, effects) stay where they are.
+const CONTROLS_HEIGHT = 88;
+function readSubPos() {
+  S.subPos = null;
+  call('player.get', { name: 'sub-pos' }).then((v) => { if (typeof v === 'number') { S.subPos = S.subPosSet = v; placeSubs(); } }).catch(() => {});
+}
+function placeSubs() {
+  if (S.subPos == null || !S.embedded || S.exited) return;
+  const up = S.visible && !el.root.classList.contains('idle');
+  // Only ever up from the position in the user's own mpv options.
+  const pos = up ? Math.min(S.subPos, Math.max(0, Math.round(100 * (1 - CONTROLS_HEIGHT / window.innerHeight)))) : S.subPos;
+  if (pos === S.subPosSet) return;
+  S.subPosSet = pos;
+  call('player.set', { name: 'sub-pos', value: pos }).catch(() => {});
+}
+
 // ── layout ──
 function build() {
   const root = document.getElementById('player');
@@ -189,6 +207,7 @@ function build() {
     setFullscreen(!S.fullscreen);
   });
   root.addEventListener('mousemove', () => wake());
+  window.addEventListener('resize', placeSubs);
   root.addEventListener('wheel', (e) => {
     if (e.target.closest('.pl-side, .pl-pop, .pl-quick-comment')) return;
     if (app.settings['player.wheelVolume'] === false) return;
@@ -387,9 +406,10 @@ function osd(text, bar) {
 
 function wake(stay = false) {
   el.root?.classList.remove('idle');
+  placeSubs();
   clearTimeout(S.idleTimer);
   if (stay || S.props.pause || S.pop || S.side || app.settings['player.autoHideControls'] === false) return;
-  S.idleTimer = setTimeout(() => { if (!S.props.pause && !S.pop && !S.dragging) el.root.classList.add('idle'); }, 2600);
+  S.idleTimer = setTimeout(() => { if (!S.props.pause && !S.pop && !S.dragging) { el.root.classList.add('idle'); placeSubs(); } }, 2600);
 }
 
 function togglePause() {
