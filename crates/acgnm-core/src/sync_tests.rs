@@ -261,6 +261,52 @@ fn deleting_on_one_device_keeps_the_others_files_away() {
 }
 
 #[test]
+fn tidying_up_on_one_device_leaves_the_others_files_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("Frieren - 01.mkv"), b"x").unwrap();
+    // What A does to the episode, and whether B's own file of it is then to stay away.
+    let user = |a: &Store, _: i64, e: i64| a.delete_episode(e).unwrap();
+    let clean = |a: &Store, _: i64, _: i64| {
+        a.conn.execute("UPDATE media SET missing=1", []).unwrap();
+        assert_eq!(a.clean_missing(None).unwrap(), (1, 1));
+    };
+    let merge = |a: &Store, w: i64, _: i64| {
+        let into = a.create_work("anime", "正確的作品").unwrap().id;
+        let se = a.add_season(into, Some(1), "", "tv").unwrap().id;
+        a.add_episode(se, Some(1.0), "", "main").unwrap();
+        a.merge_works(into, w).unwrap();
+    };
+    let emptied = |a: &Store, _: i64, e: i64| {
+        a.conn.execute("DELETE FROM media WHERE episode_id=?1", [e]).unwrap();
+        a.delete_episode(e).unwrap();
+    };
+    let cases: [(&str, &dyn Fn(&Store, i64, i64), bool); 4] = [("user", &user, true), ("clean", &clean, false), ("merge", &merge, false), ("emptied", &emptied, false)];
+    for (name, act, hidden) in cases {
+        let (a, b) = (store(), store());
+        let (w, e, _) = sample(&a);
+        a.conn.execute_batch("DELETE FROM progress; DELETE FROM comments; DELETE FROM ratings").unwrap();
+        sync(&a, &b);
+        b.add_work_key(id(&b, "葬送的芙莉蓮"), "Frieren").unwrap();
+        let scan = || crate::scan::scan_folders(&b, &[dir.path().to_path_buf()], true).unwrap().added;
+        assert_eq!(scan(), 1);
+        tick();
+        act(&a, w, e);
+        sync(&a, &b);
+        let of_b = || b.conn.query_row("SELECT hidden, episode_id IS NOT NULL FROM media WHERE source='local'", [], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?))).unwrap();
+        assert_eq!(of_b(), (hidden, false), "{name}");
+        assert_eq!(scan(), !hidden as usize, "{name}");
+        assert_eq!(of_b(), (hidden, !hidden), "{name}");
+        // A third device hears of it from B, and is told the same.
+        let c = store();
+        sync(&b, &c);
+        let marked = |s: &Store| s.sync_export(0).unwrap().rows.iter().any(|r| r.removed);
+        assert_eq!((marked(&b), marked(&c)), (hidden, hidden), "{name}");
+        sync(&a, &b);
+        assert_eq!(dump(&a), dump(&b), "{name}");
+    }
+}
+
+#[test]
 fn moving_seasons_then_deleting_the_old_work_keeps_them() {
     let (a, b) = (store(), store());
     let (w, _, _) = sample(&a);

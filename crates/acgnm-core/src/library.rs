@@ -387,16 +387,23 @@ impl Store {
              OR (target_type='episode' AND target_id IN (SELECT e.id FROM episodes e JOIN seasons s ON s.id=e.season_id WHERE s.work_id=?1))",
             [id],
         )?;
-        self.hide_media("work", id)?;
-        tx.execute("DELETE FROM works WHERE id=?1", [id])?;
+        self.remove("work", id)?;
         tx.commit()?;
         self.drop_cover(&cover.unwrap_or_default());
         Ok(())
     }
 
-    /// Before something is deleted: its files stay on disk, and without this the next scan would file them again.
-    fn hide_media(&self, target_type: &str, id: i64) -> Result<()> {
-        self.conn.execute(&format!("UPDATE media SET hidden=1 WHERE episode_id IN (SELECT e.id FROM episodes e WHERE {})", episodes_of(target_type)?), [id])?;
+    /// Delete a work, season or episode because the user said so. Its files stay on disk and are hidden, or the
+    /// next scan would file them again; the mark on the tombstone has other devices do the same with theirs.
+    fn remove(&self, target_type: &str, id: i64) -> Result<()> {
+        let table = format!("{target_type}s");
+        let uid: Option<String> = self.conn.query_row(&format!("SELECT uid FROM {table} WHERE id=?1"), [id], |r| r.get(0)).optional()?.flatten();
+        let files = self.conn.execute(&format!("UPDATE media SET hidden=1 WHERE episode_id IN (SELECT e.id FROM episodes e WHERE {})", episodes_of(target_type)?), [id])?;
+        self.conn.execute(&format!("DELETE FROM {table} WHERE id=?1"), [id])?;
+        // Without files it was tidying up, which says nothing about files elsewhere.
+        if files > 0 {
+            self.mark_removed(&table, &uid.unwrap_or_default())?;
+        }
         Ok(())
     }
 
@@ -859,8 +866,7 @@ impl Store {
 
     pub fn delete_season(&self, id: i64) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        self.hide_media("season", id)?;
-        tx.execute("DELETE FROM seasons WHERE id=?1", [id])?;
+        self.remove("season", id)?;
         tx.commit()?;
         Ok(())
     }
@@ -949,8 +955,7 @@ impl Store {
 
     pub fn delete_episode(&self, id: i64) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        self.hide_media("episode", id)?;
-        tx.execute("DELETE FROM episodes WHERE id=?1", [id])?;
+        self.remove("episode", id)?;
         tx.commit()?;
         Ok(())
     }
