@@ -1,4 +1,4 @@
-import { h, clear, toast, toastErr, confirmBox, STATUS, KIND } from '../util.js';
+import { h, clear, toast, toastErr, confirmBox, readNumber, STATUS, KIND } from '../util.js';
 import { call, app, setSetting } from '../api.js';
 import { icon } from '../icons.js';
 import { router } from '../router.js';
@@ -19,7 +19,16 @@ export async function renderSettings(page, params = {}) {
   page.append(h('h1', { style: { marginBottom: '22px' } }, '設定'), h('div.settings', nav, body));
 
   const toggle = (key) => { const i = h('input', { type: 'checkbox', checked: !!s[key], onchange: () => setSetting(key, i.checked) }); return h('label.switch', i, h('span')); };
-  const number = (key, opts = {}) => { const i = h('input.input', { type: 'number', value: s[key], style: { width: '90px' }, ...opts, onchange: () => setSetting(key, +i.value) }); return i; };
+  const number = (key, opts) => {
+    let good = Math.min(opts.max, Math.max(opts.min, +s[key] || 0));
+    const i = h('input.input', { type: 'number', step: 1, value: good, style: { width: '90px' }, ...opts, onchange: async () => {
+      const v = readNumber(i.value, opts);
+      if (v == null) toast(`請輸入 ${opts.min} 到 ${opts.max} 的數字`, { error: true });
+      else try { await setSetting(key, v); good = v; } catch (e) { toastErr(e); }
+      i.value = good;
+    } });
+    return i;
+  };
   const select = (key, options) => { const el = h('select.select', { onchange: () => setSetting(key, el.value) }, options.map(([k, l]) => h('option', { value: k, selected: s[key] === k }, l))); return el; };
   const scanNow = async () => {
     try {

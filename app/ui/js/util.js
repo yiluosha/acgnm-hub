@@ -64,6 +64,13 @@ export function relTime(ts) {
   return `${dt.getFullYear()}/${dt.getMonth() + 1}/${dt.getDate()}`;
 }
 
+/** The number typed in a field, or null if it isn't one from min to max. Whole numbers unless `step` has decimals. */
+export function readNumber(text, { min = -Infinity, max = Infinity, step = 1 } = {}) {
+  if (!String(text).trim()) return null;
+  const v = Number.isInteger(step) ? Math.round(+text) : Math.round(+text * 100) / 100;
+  return v >= min && v <= max ? v : null;
+}
+
 export function debounce(fn, ms = 200) {
   let t;
   return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };

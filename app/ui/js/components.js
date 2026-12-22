@@ -17,7 +17,7 @@ export function rating({ type, id, value, compact = false, onChange }) {
     num.onclick = () => {
       const inp = h('input.input.value-input', { type: 'number', min: 0, max: 10, step: 0.1, value: cur ?? '', 'data-own-escape': true });
       inp.onkeydown = (e) => { if (e.key === 'Enter') inp.blur(); if (e.key === 'Escape') { inp.value = cur ?? ''; inp.blur(); } };
-      inp.onblur = () => { const v = inp.value.trim(); v === '' ? (cur != null ? save(null) : render()) : save(+v); };
+      inp.onblur = () => { const v = inp.value.trim(); inp.validity.badInput ? render() : v === '' ? (cur != null ? save(null) : render()) : save(+v); };
       num.replaceWith(inp);
       inp.focus();
       inp.select();

@@ -1,4 +1,4 @@
-import { h, clear, escapeHtml, cover, posterCard, KIND, REL, ROLE, SEASON_KIND, statusFor, isReading, unitOf, placeText, begun, fmtTime, fmtScore, toast, toastErr, confirmBox, promptBox, modal, menu, phGradient, relTime } from '../util.js';
+import { h, clear, escapeHtml, cover, posterCard, KIND, REL, ROLE, SEASON_KIND, statusFor, isReading, unitOf, placeText, begun, fmtTime, fmtScore, toast, toastErr, confirmBox, promptBox, modal, menu, phGradient, relTime, readNumber } from '../util.js';
 import { call, coverUrl, can } from '../api.js';
 import { icon } from '../icons.js';
 import { router } from '../router.js';
@@ -348,6 +348,7 @@ function editEpisode(e, d) {
     return h('div.stack', h('h2', '編輯集數'),
       h('div.kv', h('label', '集數'), num, h('label', '標題'), title, h('label', '類型'), kind, h('label', '所屬季'), season),
       h('div.foot', h('button.btn.ghost', { onclick: () => close() }, '取消'), h('button.btn.primary', { onclick: async () => {
+        if (num.validity.badInput) return toast('集數要填數字', { error: true });
         try {
           await call('episodes.update', { id: e.id, number: num.value === '' ? null : +num.value, title: title.value, kind: kind.value, seasonId: +season.value });
           close(); router.refresh();
@@ -376,7 +377,7 @@ function seasonMenu(anchor, sv, d) {
 
 function editSeason(s) {
   modal((close) => {
-    const num = h('input.input', { type: 'number', value: s.number });
+    const num = h('input.input', { type: 'number', min: 0, step: 1, value: s.number });
     const title = h('input.input', { value: s.title, placeholder: '例如：第二季、劇場版、鎮魂歌篇' });
     const kind = h('select.select', Object.entries(SEASON_KIND).map(([k, l]) => h('option', { value: k, selected: s.kind === k }, l)));
     const year = h('input.input', { type: 'number', value: s.year ?? '' });
@@ -390,8 +391,12 @@ function editSeason(s) {
         h('label', '片頭'), h('div.row', is, '到', ie), h('label', '片尾開始'), os),
       h('div.muted', { style: { fontSize: '12px' } }, '片頭片尾時間整季共用。影片有 OP/ED 章節時會自動偵測，不用填。播放時也能在「更多」選單用目前時間設定。'),
       h('div.foot', h('button.btn.ghost', { onclick: () => close() }, '取消'), h('button.btn.primary', { onclick: async () => {
+        const n = readNumber(num.value, { min: 0 });
+        if (n == null) { num.value = s.number; return toast('季數要填 0 以上的整數（0 是特別篇）', { error: true }); }
+        if (year.validity.badInput) return toast('年份要填數字', { error: true });
+        if ([is, ie, os].some((i) => Number.isNaN(parse(i.value)))) return toast('時間請填成 01:30 這樣的格式', { error: true });
         try {
-          await call('seasons.update', { id: s.id, patch: { number: +num.value, title: title.value, kind: kind.value, year: year.value ? +year.value : null, skipIntroStart: parse(is.value), skipIntroEnd: parse(ie.value), skipOutroStart: parse(os.value) } });
+          await call('seasons.update', { id: s.id, patch: { number: n, title: title.value, kind: kind.value, year: year.value ? +year.value : null, skipIntroStart: parse(is.value), skipIntroEnd: parse(ie.value), skipOutroStart: parse(os.value) } });
           close(); router.refresh();
         } catch (er) { toastErr(er); }
       } }, '儲存')));
@@ -443,6 +448,7 @@ function editWork(w) {
     return h('div.stack', h('h2', '編輯作品'),
       h('div.kv', h('label', '標題'), f.title, h('label', '原文標題'), f.native, h('label', '別名'), f.alt, h('label', '類型'), f.kind, h('label', '年份'), f.year, h('label', '簡介'), f.syn),
       h('div.foot', h('button.btn.ghost', { onclick: () => close() }, '取消'), h('button.btn.primary', { onclick: async () => {
+        if (f.year.validity.badInput) return toast('年份要填數字', { error: true });
         try {
           await call('works.update', { id: w.id, patch: { title: f.title.value, titleNative: f.native.value, titleAlt: f.alt.value.split('\n'), kind: f.kind.value, year: f.year.value ? +f.year.value : null, synopsis: f.syn.value } });
           close(); router.refresh();
