@@ -10,7 +10,7 @@ use super::{ask, epub, links, text, WithStore};
 use crate::library::{episode_label, Store};
 use crate::model::Work;
 use crate::parse::title_key;
-use crate::scan::{skip_entry, NewEpisode, ScanOptions, ScanReport};
+use crate::scan::{skip_entry, NewEpisode, Reach, ScanOptions, ScanReport};
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -60,12 +60,12 @@ pub fn scan_reading_with(store: WithStore, folders: &[ReadFolder], opt: &ScanOpt
     })?;
     let mut seen: HashSet<String> = HashSet::new();
     let mut back: Vec<i64> = vec![];
+    let mut reach = Reach::default();
     for f in folders {
-        if !f.path.is_dir() {
-            rep.errors.push(format!("資料夾不存在或無法讀取：{}", f.path.display()));
+        if !reach.open(&f.path, &mut rep.errors) {
             continue;
         }
-        let units = find(f, &mut rep.errors);
+        let units = find(f, &mut reach, &mut rep.errors);
         // Whether the files next to each other are parts of one work: most of them carry a number.
         let mut parts: HashMap<PathBuf, (usize, usize)> = HashMap::new();
         // Folders that are one novel's: a book in them carries the folder's name, so the ones that don't
@@ -127,12 +127,13 @@ pub fn scan_reading_with(store: WithStore, folders: &[ReadFolder], opt: &ScanOpt
             rep.merge(r);
         }
     }
-    let gone: Vec<i64> = known
+    reach.settle(known.keys(), &mut rep.errors);
+    let away: Vec<&Known> = known
         .iter()
-        .filter(|(uri, k)| !k.missing && !seen.contains(*uri))
-        .filter(|(uri, _)| folders.iter().any(|f| Path::new(uri).starts_with(&f.path)) && !Path::new(uri).exists())
-        .map(|(_, k)| k.id)
+        .filter(|(uri, k)| (!k.missing || opt.clean_missing) && !seen.contains(*uri) && reach.gone(uri))
+        .map(|(_, k)| k)
         .collect();
+    let gone: Vec<i64> = away.iter().filter(|k| !k.missing).map(|k| k.id).collect();
     (rep.restored, rep.missing) = (back.len(), gone.len());
     rep.cleaned = ask(store, |s| {
         let tx = s.conn.unchecked_transaction()?;
@@ -146,7 +147,7 @@ pub fn scan_reading_with(store: WithStore, folders: &[ReadFolder], opt: &ScanOpt
             s.refresh_auto_status(w)?;
         }
         tx.commit()?;
-        Ok(if opt.clean_missing && !gone.is_empty() { s.clean_missing(None)?.1 } else { 0 })
+        Ok(if opt.clean_missing && !gone.is_empty() { s.clean_media(&away.iter().map(|k| k.id).collect::<Vec<_>>())?.1 } else { 0 })
     })?;
     rep.millis = started.elapsed().as_millis();
     Ok(rep)
@@ -183,7 +184,7 @@ fn is_side_image(name: &str) -> bool {
     ["cover", "folder", "poster", "thumb", "封面"].iter().any(|w| n.starts_with(w))
 }
 
-fn find(f: &ReadFolder, errors: &mut Vec<String>) -> Vec<Unit> {
+fn find(f: &ReadFolder, reach: &mut Reach, errors: &mut Vec<String>) -> Vec<Unit> {
     let mut out: Vec<Unit> = vec![];
     // Folder → images directly in it, for everything where a folder counts as one thing.
     let mut picture_dirs: HashMap<PathBuf, (usize, usize)> = HashMap::new();
@@ -198,7 +199,7 @@ fn find(f: &ReadFolder, errors: &mut Vec<String>) -> Vec<Unit> {
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
-                errors.push(e.to_string());
+                reach.fail(&f.path, e, errors);
                 continue;
             }
         };

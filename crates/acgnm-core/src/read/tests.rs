@@ -190,6 +190,31 @@ fn novel_versions_share_a_volume() {
 }
 
 #[test]
+fn an_offline_folder_says_nothing_about_its_files() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path().join("漫畫");
+    let away = t.path().join("away");
+    zip_of(&r.join("作品/第01巻.cbz"), &[("1.png", picture(8, 8))]);
+    zip_of(&r.join("作品/第02巻.cbz"), &[("1.png", picture(8, 8))]);
+    let s = store();
+    let opt = ScanOptions { clean_missing: true, ..Default::default() };
+    let scan = || scan_reading(&s, &[folder(&r, "comic")], &opt).unwrap();
+    scan();
+    std::fs::rename(&r, &away).unwrap();
+    let rep = scan();
+    assert_eq!((rep.missing, rep.cleaned, rep.errors.len()), (0, 0, 1), "unplugged");
+    std::fs::create_dir(&r).unwrap();
+    let rep = scan();
+    assert_eq!((rep.missing, rep.cleaned, rep.errors.len()), (0, 0, 1), "nothing mounted");
+    assert_eq!(volumes(&s, "作品"), ["volume/1/", "volume/2/"]);
+    std::fs::remove_dir(&r).unwrap();
+    std::fs::rename(&away, &r).unwrap();
+    std::fs::remove_file(r.join("作品/第02巻.cbz")).unwrap();
+    let rep = scan();
+    assert_eq!((rep.missing, rep.cleaned), (1, 1), "really deleted");
+}
+
+#[test]
 fn versions_filed_apart_can_be_joined() {
     let t = tempfile::tempdir().unwrap();
     let r = t.path().join("books");

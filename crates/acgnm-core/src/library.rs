@@ -838,17 +838,23 @@ impl Store {
     /// Episodes you watched, rated or commented on are kept as "information only".
     /// Returns (file records removed, episodes removed).
     pub fn clean_missing(&self, work_id: Option<i64>) -> Result<(usize, usize)> {
-        let tx = self.conn.unchecked_transaction()?;
-        let eps: Vec<i64> = {
-            let mut st = tx.prepare(
-                "SELECT DISTINCT e.id FROM episodes e JOIN media m ON m.episode_id=e.id
+        let ids: Vec<i64> = {
+            let mut st = self.conn.prepare(
+                "SELECT m.id FROM episodes e JOIN media m ON m.episode_id=e.id
                  WHERE m.missing=1 AND m.source='local' AND (?1 IS NULL OR e.season_id IN (SELECT id FROM seasons WHERE work_id=?1))",
             )?;
             let rows = st.query_map([work_id], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
+        self.clean_media(&ids)
+    }
+
+    /// The same for these file records only, all of them known to be gone.
+    pub fn clean_media(&self, ids: &[i64]) -> Result<(usize, usize)> {
+        let tx = self.conn.unchecked_transaction()?;
         let (mut media, mut removed) = (0, 0);
-        for e in eps {
+        for id in ids {
+            let Some(e) = tx.query_row("SELECT episode_id FROM media WHERE id=?1", [id], |r| r.get::<_, Option<i64>>(0)).optional()?.flatten() else { continue };
             let touched: i64 = tx.query_row(
                 "SELECT (SELECT COUNT(*) FROM progress p JOIN media m ON m.id=p.media_id WHERE m.episode_id=?1)
                       + (SELECT COUNT(*) FROM comments WHERE target_type='episode' AND target_id=?1)
@@ -859,7 +865,7 @@ impl Store {
             if touched > 0 {
                 continue;
             }
-            media += tx.execute("DELETE FROM media WHERE episode_id=?1 AND missing=1 AND source='local'", [e])?;
+            media += tx.execute("DELETE FROM media WHERE id=?1 AND missing=1 AND source='local'", [id])?;
             let left: i64 = tx.query_row("SELECT COUNT(*) FROM media WHERE episode_id=?1", [e], |r| r.get(0))?;
             if left == 0 {
                 tx.execute("DELETE FROM episodes WHERE id=?1", [e])?;
