@@ -336,6 +336,47 @@ fn hostile_archives() {
     assert!(t0.elapsed().as_secs() < 5);
 }
 
+/// Mark every entry of a zip as encrypted, in both places a zip says so.
+fn lock_zip(path: &Path) {
+    let mut b = std::fs::read(path).unwrap();
+    for i in 0..b.len() - 4 {
+        match &b[i..i + 4] {
+            b"PK\x03\x04" => b[i + 6] |= 1,
+            b"PK\x01\x02" => b[i + 8] |= 1,
+            _ => {}
+        }
+    }
+    std::fs::write(path, b).unwrap();
+}
+
+#[test]
+fn locked_zips_say_so() {
+    let t = tempfile::tempdir().unwrap();
+    let (p, cache) = (t.path().join("a.cbz"), t.path().join("cache"));
+    zip_of(&p, &[("1.png", picture(5, 5)), ("2.png", picture(5, 5))]);
+    let plain = std::fs::read(&p).unwrap();
+    lock_zip(&p);
+    let e = Pages::open(&p, &cache).unwrap_err().to_string();
+    assert!(e.contains("密碼"), "{e}");
+    // Packed in a way that can't be read here (LZMA).
+    let mut b = plain;
+    for i in 0..b.len() - 4 {
+        match &b[i..i + 4] {
+            b"PK\x03\x04" => b[i + 8] = 14,
+            b"PK\x01\x02" => b[i + 10] = 14,
+            _ => {}
+        }
+    }
+    std::fs::write(&p, b).unwrap();
+    let e = Pages::open(&p, &cache).unwrap_err().to_string();
+    assert!(e.contains("壓縮方式"), "{e}");
+    let p = t.path().join("a.epub");
+    epub_of(&p, "x", "ja", &[("一", JA)]);
+    lock_zip(&p);
+    let e = TextBook::open(&p).err().unwrap().to_string();
+    assert!(e.contains("密碼"), "{e}");
+}
+
 #[test]
 fn avif_pages_have_a_size() {
     let mut b = b"\0\0\0\x1cftypavif\0\0\0\0avifmif1miaf\0\0\0\0meta".to_vec();
@@ -420,6 +461,29 @@ fn unpacked_books_stay_readable() {
     }
     std::fs::remove_dir_all(t.path().join("cache")).unwrap();
     shelf.picture(&books[OPEN_BOOKS], 1).expect("unpacked again");
+}
+
+#[test]
+fn locked_7z_and_rar_say_so() {
+    if tar().is_none() {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let bytes = |hex: &str| -> Vec<u8> { (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap()).collect() };
+    // One picture, packed with AES; then the same with its name hidden too.
+    let content = "377abcaf271c0004f273539e100000000000000036000000000000002ad7f17f5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a0104060001091000070b0100012406f107010213000c10000800000501110d0031002e0070006e006700000015060100200000000000";
+    let header = "377abcaf271c0004be7b894c100000000000000018000000000000000b2d928a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a17060001091000070b0100012406f107010213000c100000";
+    put(&t.path().join("a.cb7"), &bytes(content));
+    put(&t.path().join("b.7z"), &bytes(header));
+    // Many a cbr is a zip in truth.
+    zip_of(&t.path().join("c.cbr"), &[("1.png", picture(5, 5))]);
+    lock_zip(&t.path().join("c.cbr"));
+    for n in ["a.cb7", "b.7z", "c.cbr"] {
+        let e = Pages::open(&t.path().join(n), &cache).unwrap_err().to_string();
+        assert!(e.contains("加了密碼"), "{n}: {e}");
+    }
+    assert_eq!(std::fs::read_dir(cache.join("unpacked")).unwrap().count(), 0, "nothing left behind");
 }
 
 /// rar/7z/tar go through the system's bsdtar; skipped where it isn't installed.
