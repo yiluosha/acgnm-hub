@@ -111,9 +111,9 @@ impl Provider for PluginProvider {
     }
     fn list(&self, url: &str) -> Result<Vec<RemoteItem>> {
         let mut items: Vec<RemoteItem> = serde_json::from_value(self.call("list", json!({ "url": url }))?)?;
-        for i in items.iter_mut().filter(|i| i.episode.is_none()) {
+        for i in &mut items {
             let parsed = crate::parse::parse_filename(&i.title, &[]);
-            i.episode = parsed.episode;
+            i.episode = i.episode.or(parsed.episode);
             i.season = i.season.or(parsed.season);
         }
         Ok(items)
@@ -165,7 +165,7 @@ mod tests {
     fn program_in_the_plugin_folder() {
         let dir = std::env::temp_dir().join(format!("acgnm-plugin-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("reply.json"), r#"{"result":[{"guid":"1","title":"Show S2 - 05"}]}"#).unwrap();
+        std::fs::write(dir.join("reply.json"), r#"{"result":[{"guid":"1","title":"Show S2 - 05"},{"guid":"2","title":"Show S2 - 06","episode":18},{"guid":"3","title":"Show S2 - 07","season":3}]}"#).unwrap();
         let name = if cfg!(windows) { "mysite.cmd" } else { "mysite.sh" };
         std::fs::write(dir.join(name), if cfg!(windows) { "@type reply.json\r\n" } else { "#!/bin/sh\ncat reply.json\n" }).unwrap();
         #[cfg(unix)]
@@ -173,7 +173,8 @@ mod tests {
         let manifest = PluginManifest { id: "mysite".into(), name: "My Site".into(), command: vec![name.into()], handles: vec![], capabilities: vec!["list".into()], note: String::new() };
         let p = PluginProvider { manifest, dir: dir.clone(), patterns: vec![] };
         let items = p.list("https://mysite.tv/").unwrap();
-        assert_eq!((items[0].season, items[0].episode), (Some(2), Some(5.0)), "read from the title when the plugin leaves it out");
+        let read: Vec<_> = items.iter().map(|i| (i.season, i.episode)).collect();
+        assert_eq!(read, [(Some(2), Some(5.0)), (Some(2), Some(18.0)), (Some(3), Some(7.0))], "what the plugin leaves out is read from the title");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
