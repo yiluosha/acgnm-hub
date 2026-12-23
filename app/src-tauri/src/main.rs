@@ -48,6 +48,7 @@ fn main() {
             let st = AppState::init(app.handle())?;
             app.manage(st);
             tracker_task::start(app.handle().clone());
+            tracker_task::watch_library(app.handle().clone());
             share::init(app.handle().clone());
             // Warm up mpv shortly after start so the first play is instant.
             let h = app.handle().clone();

@@ -98,6 +98,7 @@ function wireKeys() {
   keys.on('global', 'openFiles', () => player.openFiles());
   keys.on('global', 'openUrl', openUrlDialog);
   keys.on('global', 'help', showHelp);
+  keys.on('global', 'refresh', () => { if (!player.isActive() && !reader.isActive()) router.refresh(); });
   keys.on('global', 'navBack', () => (reader.isActive() ? reader.close() : player.isActive() ? player.close() : router.back()));
   keys.on('global', 'focusSearch', () => {
     if (player.isActive() || reader.isActive()) return;
@@ -107,13 +108,14 @@ function wireKeys() {
   window.addEventListener('mouseup', (e) => { if (e.button !== 3) return; if (reader.isActive()) reader.close(); else if (!player.isActive()) router.back(); });
 }
 
-/** Something changed from a paired tablet: show it, unless the user is in the middle of something. */
+/** Something changed from a paired tablet or the command line: show it, unless the user is in the middle of something. */
 function wireRemoteChanges() {
   let t = 0;
-  listen('library-changed', () => {
+  listen('library-changed', (c) => {
+    if (c?.method === 'external') loadInfo().catch(() => {}); // folders may have been added, too
     clearTimeout(t);
     t = setTimeout(() => {
-      if (!inUse() && ['home', 'library', 'work', 'creator'].includes(router.current?.name)) router.refresh();
+      if (!inUse() && ['home', 'library', 'work', 'creator', 'tags', 'tracker'].includes(router.current?.name)) router.refresh();
     }, 1500);
   });
 }

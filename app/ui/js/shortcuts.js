@@ -75,6 +75,7 @@ export const ACTIONS = [
   ['palette', '搜尋與指令', ['Ctrl+k', 'Ctrl+p'], 'global'],
   ['openFiles', '開啟檔案', ['Ctrl+o'], 'global'],
   ['openUrl', '開啟網址', ['Ctrl+u'], 'global'],
+  ['refresh', '重新整理', ['F5'], 'global'],
   ['navBack', '上一頁', ['Alt+ArrowLeft'], 'global'],
   ['focusSearch', '搜尋作品庫', ['Ctrl+f', '/'], 'global'],
 ];

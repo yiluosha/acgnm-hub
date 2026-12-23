@@ -3,6 +3,7 @@
 use crate::state::AppState;
 use acgnm_core::folders;
 use acgnm_core::tracker::{self, Subscription};
+use acgnm_core::Store;
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -42,6 +43,23 @@ pub fn start(app: AppHandle) {
             }
         })
         .ok();
+}
+
+/// Another process (the command line) may change the library while the app is open: have the page refreshed.
+/// Call before the page loads: what it shows is at least as new as the state this starts from.
+pub fn watch_library(app: AppHandle) {
+    // SQLite counts only what others wrote, as seen by this connection.
+    let version = |s: &Store| s.conn.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0)).ok();
+    let mut last = version(&app.state::<AppState>().store());
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(2));
+        // Busy now: ask again next time.
+        let seen = app.state::<AppState>().store_within(Duration::ZERO).and_then(|s| version(&s));
+        if seen.is_some() && seen != last {
+            last = seen;
+            let _ = app.emit("library-changed", json!({ "method": "external" }));
+        }
+    });
 }
 
 /// Rescan folders and check every enabled subscription. Returns a summary for the UI.

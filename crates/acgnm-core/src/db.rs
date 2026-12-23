@@ -302,7 +302,10 @@ pub fn open(path: &Path) -> Result<Connection> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let conn = Connection::open(path)?;
+    let mut conn = Connection::open(path)?;
+    // The app and the command line can have the library open together. A transaction that reads first and
+    // writes later would fail at once if the other one wrote in between; this way it waits for its turn.
+    conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version > 0 && version < BACKUP_BEFORE {
         let backup = path.with_file_name(format!("{BACKUP_NAME}{version}.db"));
@@ -328,7 +331,7 @@ pub fn backup_has_cover(conn: &Connection, cover: &str) -> bool {
 }
 
 /// A second connection that can only read. Used by LAN sharing, so browsing from another device never
-/// waits for a folder scan and can't write even by mistake.
+/// waits for a folder scan and can't write even by mistake. Also how the command line reads.
 pub fn open_read_only(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     conn.execute_batch("PRAGMA busy_timeout=3000; PRAGMA query_only=ON;")?;
