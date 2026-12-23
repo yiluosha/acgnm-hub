@@ -42,12 +42,15 @@ acgnm-hub/
 │  │   ├─ anchors.rs     留言裡的 @時間 解析
 │  │   ├─ provider/      片源介面 + local / youtube / url / plugin / bahamut
 │  │   └─ tracker.rs     自動抓新集數（追蹤、偵測、下載）
-│  │   ├─ api.rs         只碰資料庫的 API method（桌面版與區網分享共用）
+│  │   ├─ api.rs         不需要視窗的 API method：資料庫、線上片源、AniList（桌面版、區網分享、命令列共用）
+│  │   ├─ folders.rs     設定裡的資料夾與全部重新掃描
+│  │   ├─ meta.rs        AniList
 │  │   ├─ sync.rs        多裝置同步：trigger 記錄變更、匯出、合併
 │  │   ├─ read/          Reader：開檔、整理、日中對齊（第 10 節）
 │  │   └─ probe.rs       讀 MKV/MP4 的軌道、codec、章節、文字字幕（給瀏覽器播放用）
 │  ├─ acgnm-share/     區網分享：HTTP server、配對、Range 串流（與 Tauri 無關）
-│  └─ acgnm-mpv/       mpv process + JSON IPC（Windows named pipe / Unix socket）
+│  ├─ acgnm-mpv/       mpv process + JSON IPC（Windows named pipe / Unix socket）
+│  └─ acgnm-cli/       命令列（CLI.md）：core API 的 JSON 介面，給腳本和 agent
 ├─ app/
 │  ├─ src-tauri/        Tauri 指令層（薄薄一層，把 core 暴露給 UI）
 │  └─ ui/               前端：每個功能一個 ES module

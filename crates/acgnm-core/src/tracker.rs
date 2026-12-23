@@ -249,7 +249,8 @@ pub fn source_url(provider: &str, typed: &str) -> Result<String> {
     }
 }
 
-fn matches(sub: &Subscription, title: &str) -> bool {
+/// Whether the rules of `sub` let a title through.
+pub fn matches(sub: &Subscription, title: &str) -> bool {
     let inc = sub.include_pattern.trim();
     let exc = sub.exclude_pattern.trim();
     let ok_inc = inc.is_empty() || Regex::new(&format!("(?i){inc}")).map(|r| r.is_match(title)).unwrap_or(false);

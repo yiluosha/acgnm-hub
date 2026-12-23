@@ -298,6 +298,9 @@ const MIGRATIONS: &[&str] = &[
 const BACKUP_BEFORE: i64 = 7;
 const BACKUP_NAME: &str = "library-backup-v";
 
+/// The version of the library this build reads and writes.
+pub const VERSION: i64 = MIGRATIONS.len() as i64;
+
 pub fn open(path: &Path) -> Result<Connection> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;

@@ -3,6 +3,17 @@
 version = 4
 
 [[package]]
+name = "acgnm-cli"
+version = "0.1.0"
+dependencies = [
+ "acgnm-core",
+ "anyhow",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "acgnm-core"
 version = "0.1.0"
 dependencies = [

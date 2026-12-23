@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/acgnm-core", "crates/acgnm-share", "crates/acgnm-mpv", "app/src-tauri"]
+members = ["crates/acgnm-core", "crates/acgnm-share", "crates/acgnm-mpv", "crates/acgnm-cli", "app/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

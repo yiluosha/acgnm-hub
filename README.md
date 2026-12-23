@@ -2,7 +2,7 @@
 
 看動畫、電影、漫畫、小說和插畫的輕量 Windows app，全部放在同一個作品庫。播放核心是 **mpv**，外殼是 **Tauri（Rust + WebView2）**，作品庫存在本機 **SQLite**。漫畫、小說、插畫的 Reader 在同一個程式裡，共用作品庫、tag、評分、留言與關聯；Game 模組之後再加。
 
-架構與設計理由：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)　·　Reader：[`docs/READER.md`](docs/READER.md)　·　平板與區網分享：[`docs/SHARING.md`](docs/SHARING.md)
+架構與設計理由：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)　·　Reader：[`docs/READER.md`](docs/READER.md)　·　平板與區網分享：[`docs/SHARING.md`](docs/SHARING.md)　·　命令列：[`docs/CLI.md`](docs/CLI.md)
 
 ## 功能
 
@@ -54,6 +54,9 @@
 **片源介面**
 - 任意線上片源都能用 plugin 接：一個資料夾、一個 `plugin.json`、一支任何語言寫的程式（stdin/stdout JSON），見 [`docs/PLUGINS.md`](docs/PLUGINS.md)
 - 巴哈姆特動畫瘋：用內建的官方網頁視窗播放（廣告照看），不抓串流；集數、評分、留言照樣記錄
+
+**命令列**（見 [`docs/CLI.md`](docs/CLI.md)）
+- `bin\acgnm-cli.exe` 讓腳本或 AI agent 查詢、批次整理作品庫；預設唯讀，修改前自動備份，app 開著也能用
 
 ## 在 Windows 上建置
 
@@ -128,6 +131,7 @@ mpv、ffmpeg 與 yt-dlp（`dist-bin\`）、編譯中間檔（`target\`，會很�
 crates/acgnm-core   作品庫、檔名解析、掃描、評分留言、片源、追蹤新集數；`src/read/` 是 Reader 的核心（與 UI 無關，有單元測試）
 crates/acgnm-share  區網分享：HTTP server、配對、串流（與 UI 無關，有測試）
 crates/acgnm-mpv    mpv process + JSON IPC
+crates/acgnm-cli    命令列：core API 的 JSON 介面
 app/src-tauri       Tauri 指令層
 app/ui              介面：js/modules/ 每個功能一個模組；remote/ 是平板頁面專用的檔案
 player/input.conf   mpv 獨立視窗模式用的快捷鍵

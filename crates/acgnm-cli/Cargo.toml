@@ -1,0 +1,15 @@
+[package]
+name = "acgnm-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ACGNM Hub from the command line: JSON in, JSON out, for scripts and agents"
+
+[dependencies]
+acgnm-core = { path = "../acgnm-core" }
+anyhow.workspace = true
+serde_json.workspace = true
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[dev-dependencies]
+tempfile = "3"

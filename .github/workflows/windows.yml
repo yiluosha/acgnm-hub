@@ -15,7 +15,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y mpv ffmpeg python3
-      - run: cargo test --locked -p acgnm-core -p acgnm-mpv -p acgnm-share
+      - run: cargo test --locked -p acgnm-core -p acgnm-mpv -p acgnm-share -p acgnm-cli
 
   windows:
     runs-on: windows-latest

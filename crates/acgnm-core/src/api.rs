@@ -108,6 +108,11 @@ fn run(s: &Store, method: &str, a: &Value, known: &mut bool) -> Result<Value> {
             s.attach_media(arg(a, "id")?, None)?;
             ok()
         }
+        "media.attach" => {
+            // To another episode, also of another work. What is empty after the move goes.
+            s.add_version(arg(a, "episodeId")?, arg(a, "id")?)?;
+            ok()
+        }
         "watched.set" => {
             s.set_watched(&arg::<String>(a, "type")?, arg(a, "id")?, arg(a, "watched")?)?;
             ok()

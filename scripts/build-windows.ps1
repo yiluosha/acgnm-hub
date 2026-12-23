@@ -25,9 +25,12 @@ if (-not ($installed -match '^tauri-cli ')) {
 }
 
 Write-Host 'Running core tests...'
-Invoke-Native 'cargo test' { cargo test --locked -p acgnm-core -p acgnm-mpv -p acgnm-share }
+Invoke-Native 'cargo test' { cargo test --locked -p acgnm-core -p acgnm-mpv -p acgnm-share -p acgnm-cli }
 
 Write-Host 'Building...'
+# The command line goes into dist-bin, so the installer and the portable copy both ship it as bin\acgnm-cli.exe.
+Invoke-Native 'cargo build acgnm-cli' { cargo build --release --locked -p acgnm-cli }
+Copy-Item 'target\release\acgnm-cli.exe' 'dist-bin\' -Force
 Push-Location app\src-tauri
 try { Invoke-Native 'cargo tauri build' { cargo tauri build } } finally { Pop-Location }
 
