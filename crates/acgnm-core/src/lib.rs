@@ -4,7 +4,9 @@
 pub mod anchors;
 pub mod api;
 pub mod db;
+pub mod folders;
 pub mod library;
+pub mod meta;
 pub mod model;
 pub mod parse;
 pub mod paths;

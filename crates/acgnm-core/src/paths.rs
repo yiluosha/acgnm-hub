@@ -41,6 +41,11 @@ pub fn canonical(path: &Path) -> PathBuf {
     plain_real
 }
 
+/// Where a portable copy in `program_dir` keeps its library; None for an installed one.
+pub fn portable_data(program_dir: &Path) -> Option<PathBuf> {
+    ["portable", "portable.txt"].iter().any(|f| program_dir.join(f).exists()).then(|| program_dir.join("data"))
+}
+
 /// Folders in order, each once however it is written.
 pub fn unique(dirs: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = vec![];

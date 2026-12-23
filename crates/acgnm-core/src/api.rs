@@ -2,10 +2,15 @@
 //! them through `invoke('api')`; LAN sharing offers a short list of them over HTTP (see `acgnm-share`).
 
 use crate::library::Store;
+use crate::meta;
 use crate::model::{SeasonPatch, WorkFilter, WorkPatch};
-use anyhow::{anyhow, Result};
+use crate::provider::Providers;
+use crate::read::{ask, links, WithStore};
+use crate::tracker::{self, source_url, Subscription};
+use anyhow::{anyhow, bail, Result};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
+use std::path::Path;
 
 pub fn arg<T: DeserializeOwned>(a: &Value, k: &str) -> Result<T> {
     serde_json::from_value(a.get(k).cloned().unwrap_or(Value::Null)).map_err(|e| anyhow!("參數 {k} 錯誤：{e}"))
@@ -166,6 +171,13 @@ fn run(s: &Store, method: &str, a: &Value, known: &mut bool) -> Result<Value> {
             s.delete_universe(arg(a, "id")?)?;
             ok()
         }
+        "tracker.list" => v(s.list_subscriptions(opt(a, "workId")?)?),
+        "tracker.save" => v(s.save_subscription(&arg::<Subscription>(a, "sub")?)?),
+        "tracker.delete" => {
+            s.delete_subscription(arg(a, "id")?)?;
+            ok()
+        }
+        "tracker.items" => v(s.list_feed_items(opt::<String>(a, "status")?.as_deref(), opt(a, "limit")?.unwrap_or(200))?),
         "player.context" => v(s.play_context(arg(a, "mediaId")?)?),
 
         // ── 同人 ──
@@ -188,6 +200,74 @@ fn run(s: &Store, method: &str, a: &Value, known: &mut bool) -> Result<Value> {
         _ => {
             *known = false;
             ok()
+        }
+    }
+}
+
+/// Methods that ask the network first: online sources and AniList. The library is locked only afterwards.
+/// `None`: not one of them.
+pub fn dispatch_online(store: WithStore, providers: &Providers, covers_dir: &Path, method: &str, a: &Value) -> Option<Result<Value>> {
+    let mut known = true;
+    let r = online(store, providers, covers_dir, method, a, &mut known);
+    known.then_some(r)
+}
+
+fn online(store: WithStore, providers: &Providers, covers_dir: &Path, method: &str, a: &Value, known: &mut bool) -> Result<Value> {
+    // The provider may be named; otherwise the address tells.
+    let list = || {
+        let id = opt::<String>(a, "provider")?.unwrap_or_default();
+        let url = source_url(&id, &arg::<String>(a, "url")?)?;
+        let p = if id.is_empty() { providers.for_url(&url)? } else { providers.get(&id)? };
+        p.list(&url)
+    };
+    match method {
+        "providers.list" => v(providers.infos()),
+        "online.list" => v(list()?),
+        "online.search" => v(providers.get(&arg::<String>(a, "provider")?)?.search(&arg::<String>(a, "query")?)?),
+        "online.import" => {
+            // Import a playlist / series URL as a work with streamed episodes.
+            let url = source_url("", &arg::<String>(a, "url")?)?;
+            if links::is_reading_site(&url) {
+                return ask(store, |s| links::add(s, &json!({ "url": url, "title": a["title"], "kind": a["kind"] })));
+            }
+            let p = providers.for_url(&url)?;
+            let items = p.list(&url)?;
+            let count = items.len();
+            let title = opt::<String>(a, "title")?.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "未命名播放清單".into());
+            let kind = opt::<String>(a, "kind")?.unwrap_or("anime".into());
+            let id = ask(store, |s| tracker::import(s, &p.info().id, &url, &kind, &title, items))?;
+            v(json!({ "workId": id, "count": count }))
+        }
+        "tracker.preview" => v(list()?.into_iter().take(50).collect::<Vec<_>>()),
+        "meta.search" => meta::search(&arg::<String>(a, "q")?, &opt::<String>(a, "kind")?.unwrap_or("anime".into())),
+        "meta.apply" => {
+            let work_id: i64 = arg(a, "workId")?;
+            let genres = opt::<bool>(a, "genres")?.unwrap_or(true);
+            ask(store, |s| s.get_work(work_id))?;
+            let (m, cover) = meta::fetch_for_apply(arg(a, "anilistId")?, covers_dir, &format!("w{work_id}"))?;
+            ask(store, |s| meta::apply(s, work_id, &m, cover, genres))
+        }
+        "meta.addRelated" => {
+            // Create a work for a related AniList entry and link it. The network comes first: it is what fails.
+            let work_id: i64 = arg(a, "workId")?;
+            let (title, relation) = (arg::<String>(a, "title")?, arg::<String>(a, "relation")?);
+            let kind = opt::<String>(a, "kind")?.unwrap_or("anime".into());
+            ask(store, |s| s.get_work(work_id))?;
+            let (m, cover) = meta::fetch_for_apply(arg(a, "anilistId")?, covers_dir, &format!("w{work_id}-rel"))?;
+            v(ask(store, |s| meta::add_related(s, work_id, &kind, &title, &relation, &m, cover))?)
+        }
+        "works.setCoverUrl" => {
+            let id: i64 = arg(a, "id")?;
+            let url: String = arg(a, "url")?;
+            if !(url.starts_with("https://") || url.starts_with("http://")) {
+                bail!("只能用 http(s) 網址");
+            }
+            let file = meta::download_cover(&url, covers_dir, &format!("w{id}-{}", crate::db::now()))?;
+            v(ask(store, |s| s.update_work(id, &WorkPatch { cover: Some(format!("cover/{file}")), ..Default::default() }))?)
+        }
+        _ => {
+            *known = false;
+            Ok(Value::Null)
         }
     }
 }

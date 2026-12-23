@@ -1,8 +1,8 @@
 //! Optional metadata from AniList (public GraphQL API): titles, year, synopsis, cover, genres,
 //! studio / original creator, and related works (sequel, prequel, source...).
 
-use acgnm_core::model::WorkPatch;
-use acgnm_core::Store;
+use crate::model::WorkPatch;
+use crate::Store;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -21,6 +21,16 @@ const FIELDS: &str = r#"
   relations { edges { relationType(version: 2) node { id type format title { romaji native } seasonYear startDate { year } } } }
 "#;
 
+/// AniList allows only so many requests a minute. Seconds to wait before the next one.
+#[derive(Debug)]
+pub struct RateLimited(pub u64);
+impl std::error::Error for RateLimited {}
+impl std::fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "AniList 請求太頻繁，請等 {} 秒再試", self.0)
+    }
+}
+
 fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new().try_proxy_from_env(true).timeout(std::time::Duration::from_secs(20)).build()
 }
@@ -30,7 +40,10 @@ fn gql(query: &str, vars: Value) -> Result<Value> {
         .post(ENDPOINT)
         .set("Accept", "application/json")
         .send_json(json!({ "query": query, "variables": vars }))
-        .map_err(|e| anyhow!("AniList 連線失敗：{e}"))?
+        .map_err(|e| match e {
+            ureq::Error::Status(429, r) => RateLimited(r.header("Retry-After").and_then(|s| s.parse().ok()).unwrap_or(60)).into(),
+            e => anyhow!("AniList 連線失敗：{e}"),
+        })?
         .into_json()?;
     if let Some(errs) = resp.get("errors") {
         return Err(anyhow!("AniList：{}", errs));
@@ -202,7 +215,7 @@ mod tests {
     use super::*;
 
     fn library() -> (Store, i64) {
-        let store = Store::new(acgnm_core::db::open_memory().unwrap());
+        let store = Store::new(crate::db::open_memory().unwrap());
         let id = store.create_work("anime", "Show").unwrap().id;
         (store, id)
     }

@@ -22,6 +22,29 @@ const RANGES: &[(&str, f64, f64)] = &[
     ("share.port", 1024.0, 65_535.0),
 ];
 
+/// Defaults of the settings that decide what the library does, with or without the app's window.
+pub fn library_defaults() -> Value {
+    json!({
+        "library.folders": [],
+        "library.newWorkStatus": "inbox",
+        "library.autoCleanMissing": false,
+        "library.autoStatus": true,
+        "player.finishedPercent": 92,
+        "player.finishedTailSeconds": 90,
+        "reader.folders": [],
+    })
+}
+
+/// When something counts as watched, from settings.
+pub fn rules(s: &Value) -> crate::library::Rules {
+    let d = crate::library::Rules::default();
+    crate::library::Rules {
+        finish_percent: s["player.finishedPercent"].as_f64().unwrap_or(d.finish_percent).clamp(50.0, 100.0),
+        finish_tail_secs: s["player.finishedTailSeconds"].as_f64().unwrap_or(d.finish_tail_secs).clamp(0.0, 900.0),
+        auto_status: s["library.autoStatus"].as_bool().unwrap_or(d.auto_status),
+    }
+}
+
 pub fn merge(defaults: Value, stored: Map<String, Value>) -> Value {
     let Value::Object(mut out) = defaults else { return defaults };
     for (k, v) in stored {

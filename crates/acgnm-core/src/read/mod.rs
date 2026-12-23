@@ -393,7 +393,7 @@ pub fn dispatch(shelf: &Shelf, store: WithStore, method: &str, a: &Value) -> Opt
 /// Locks the library, runs the function once and lets go of it again.
 pub type WithStore<'a> = &'a dyn Fn(&mut dyn FnMut(&Store));
 
-fn ask<T>(with: WithStore, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
+pub(crate) fn ask<T>(with: WithStore, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
     let mut f = Some(f);
     let mut out = None;
     with(&mut |s| out = f.take().map(|f| f(s)));

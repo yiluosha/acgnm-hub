@@ -1,8 +1,7 @@
 //! Background job for 自動抓新集數: rescans library folders and checks subscriptions on an interval.
 
 use crate::state::AppState;
-use acgnm_core::read::scan::{scan_reading_with, ReadFolder};
-use acgnm_core::scan::{scan_with, ScanReport};
+use acgnm_core::folders;
 use acgnm_core::tracker::{self, Subscription};
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -65,8 +64,9 @@ fn run_inner(app: &AppHandle, background: bool) -> Result<Value> {
     let mut new_lines: Vec<String> = vec![];
     let mut scan_report = Value::Null;
     if st.setting("tracker.scanFolders").as_bool().unwrap_or(true) {
-        if !folders(&st).is_empty() || !read_folders(&st).is_empty() {
-            let rep = scan_all(&st, true)?;
+        let settings = st.settings();
+        if !folders::videos(&settings).is_empty() || !folders::reading(&settings).is_empty() {
+            let rep = folders::scan_all(&|f| f(&st.store()), &settings, true)?;
             for ne in &rep.new_episodes {
                 new_lines.push(format!("{} {}", ne.work_title, ne.label));
             }
@@ -85,32 +85,6 @@ fn run_inner(app: &AppHandle, background: bool) -> Result<Value> {
     }
     let _ = app.emit("tracker", json!({ "type": "done", "summary": summary }));
     Ok(summary)
-}
-
-pub fn folders(st: &AppState) -> Vec<PathBuf> {
-    st.setting("library.folders")
-        .as_array()
-        .map(|a| a.iter().filter_map(|v| v.as_str()).map(PathBuf::from).collect())
-        .unwrap_or_default()
-}
-
-/// Folders with comics, novels and illustrations, and how each is read.
-pub fn read_folders(st: &AppState) -> Vec<ReadFolder> {
-    serde_json::from_value(st.setting("reader.folders")).unwrap_or_default()
-}
-
-pub fn scan_reading(st: &AppState, folders: &[ReadFolder], mark_new: bool) -> Result<ScanReport> {
-    let opts = st.scan_options(mark_new);
-    scan_reading_with(&|f| f(&st.store()), folders, &opts)
-}
-
-/// Videos and everything the Reader opens.
-pub fn scan_all(st: &AppState, mark_new: bool) -> Result<ScanReport> {
-    let opts = st.scan_options(mark_new);
-    let videos = folders(st); // before the library is locked: reading settings locks it too
-    let mut rep = scan_with(&st.store(), &videos, &opts)?;
-    rep.merge(scan_reading(st, &read_folders(st), mark_new)?);
-    Ok(rep)
 }
 
 pub fn check_one(app: &AppHandle, sub: &Subscription, new_lines: &mut Vec<String>) -> Value {

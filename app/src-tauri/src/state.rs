@@ -31,10 +31,9 @@ impl AppState {
     pub fn init(app: &AppHandle) -> Result<Self> {
         let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
         // Portable mode: a `portable` file next to the exe keeps all data beside it.
-        let data_dir = if exe_dir.join("portable").exists() || exe_dir.join("portable.txt").exists() {
-            exe_dir.join("data")
-        } else {
-            app.path().app_data_dir()?
+        let data_dir = match acgnm_core::paths::portable_data(&exe_dir) {
+            Some(d) => d,
+            None => app.path().app_data_dir()?,
         };
         std::fs::create_dir_all(&data_dir)?;
         let covers_dir = data_dir.join("covers");
@@ -82,13 +81,7 @@ impl AppState {
 
     /// Copy the settings that change library behaviour into the store.
     pub fn apply_rules(&self) {
-        let s = self.settings();
-        let d = acgnm_core::library::Rules::default();
-        let rules = acgnm_core::library::Rules {
-            finish_percent: s["player.finishedPercent"].as_f64().unwrap_or(d.finish_percent).clamp(50.0, 100.0),
-            finish_tail_secs: s["player.finishedTailSeconds"].as_f64().unwrap_or(d.finish_tail_secs).clamp(0.0, 900.0),
-            auto_status: s["library.autoStatus"].as_bool().unwrap_or(d.auto_status),
-        };
+        let rules = acgnm_core::settings::rules(&self.settings());
         self.store().rules = rules;
     }
 
@@ -125,16 +118,6 @@ impl AppState {
         acgnm_core::settings::merge(default_settings(&self.paths), stored)
     }
 
-    /// Scan options from settings.
-    pub fn scan_options(&self, mark_new: bool) -> acgnm_core::scan::ScanOptions {
-        let s = self.settings();
-        acgnm_core::scan::ScanOptions {
-            mark_new,
-            new_work_status: s["library.newWorkStatus"].as_str().unwrap_or("inbox").to_string(),
-            clean_missing: s["library.autoCleanMissing"].as_bool().unwrap_or(false),
-        }
-    }
-
     pub fn setting(&self, key: &str) -> Value {
         self.settings().get(key).cloned().unwrap_or(Value::Null)
     }
@@ -147,13 +130,7 @@ fn log_err(r: Result<()>) {
 }
 
 pub fn default_settings(paths: &Paths) -> Value {
-    json!({
-        "library.folders": [],
-        "library.newWorkStatus": "inbox",
-        "library.autoCleanMissing": false,
-        "library.autoStatus": true,
-        "player.finishedPercent": 92,
-        "player.finishedTailSeconds": 90,
+    let mut all = json!({
         "player.autoNext": false,
         "player.resume": true,
         "player.rememberSpeed": true,
@@ -180,7 +157,6 @@ pub fn default_settings(paths: &Paths) -> Value {
         "ui.theme": "dark",
         "ui.accent": "#7c9cff",
         "ui.cardSize": "m",
-        "reader.folders": [],
         "reader.comicMode": "auto",
         "reader.comicDir": "rtl",
         "reader.comicFit": "page",
@@ -205,7 +181,11 @@ pub fn default_settings(paths: &Paths) -> Value {
         "share.enabled": false,
         "share.port": acgnm_share::DEFAULT_PORT,
         "shortcuts": {}
-    })
+    });
+    if let (Value::Object(all), Value::Object(library)) = (&mut all, acgnm_core::settings::library_defaults()) {
+        all.extend(library);
+    }
+    all
 }
 
 fn mime(path: &Path) -> &'static str {

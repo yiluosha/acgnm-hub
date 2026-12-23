@@ -2,13 +2,12 @@
 //! to the methods of its own namespace, which keeps modules independent.
 
 use crate::state::AppState;
-use crate::{meta, player, share, tracker_task};
+use crate::{player, share, tracker_task};
 use acgnm_core::api::{arg, opt, v};
+use acgnm_core::folders;
 use acgnm_core::model::WorkPatch;
 use acgnm_core::provider::normalize_input;
 use acgnm_core::read::{self, links, scan::ReadFolder};
-use acgnm_core::scan::scan_with;
-use acgnm_core::tracker::{source_url, Subscription};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -54,7 +53,7 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
         }
 
         // ── library folders & scan ──
-        "library.folders" => v(tracker_task::folders(&st)),
+        "library.folders" => v(folders::videos(&st.settings())),
         "library.addFolder" => {
             let picked = match opt::<String>(a, "path")? {
                 Some(p) => Some(PathBuf::from(p)),
@@ -62,37 +61,20 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
             };
             let Some(p) = picked else { return ok() };
             let _ = tauri::Emitter::emit(app, "scan-start", ());
-            let mut f = tracker_task::folders(&st);
-            if !f.contains(&p) {
-                f.push(p.clone());
-            }
-            st.store().set_setting("library.folders", &json!(f))?;
-            // Adding a folder (again) asks for everything in it, also what was removed from the library before.
-            st.store().unhide_under(&p)?;
-            let opts = st.scan_options(false);
-            let rep = scan_with(&st.store(), &[p], &opts)?;
-            v(json!({ "folders": f, "report": rep }))
+            folders::add_videos(&|f| f(&st.store()), &st.settings(), p)
         }
         "library.removeFolder" => {
             let p: String = arg(a, "path")?;
-            let f: Vec<PathBuf> = tracker_task::folders(&st).into_iter().filter(|x| x.to_string_lossy() != p).collect();
+            let f: Vec<PathBuf> = folders::videos(&st.settings()).into_iter().filter(|x| x.to_string_lossy() != p).collect();
             st.store().set_setting("library.folders", &json!(f))?;
             v(f)
         }
-        "library.scan" => {
-            let f = tracker_task::folders(&st);
-            let opts = st.scan_options(opt::<bool>(a, "markNew")?.unwrap_or(true));
-            let mut rep = scan_with(&st.store(), &f, &opts)?;
-            rep.merge(tracker_task::scan_reading(&st, &tracker_task::read_folders(&st), opts.mark_new)?);
-            v(rep)
-        }
+        "library.scan" => v(folders::scan_all(&|f| f(&st.store()), &st.settings(), opt::<bool>(a, "markNew")?.unwrap_or(true))?),
 
         // ── Reader ──
         "read.addFolder" => {
             let f: ReadFolder = serde_json::from_value(a["folder"].clone()).map_err(|_| anyhow!("參數 folder 錯誤"))?;
-            if !matches!(f.kind.as_str(), "comic" | "novel" | "illustration") {
-                bail!("請選擇漫畫、小說或插畫");
-            }
+            folders::check_kind(&f.kind)?;
             let what = match f.kind.as_str() {
                 "comic" => "選擇漫畫資料夾",
                 "novel" => "選擇小說資料夾",
@@ -101,17 +83,11 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
             let picked = if f.path.as_os_str().is_empty() { app.dialog().file().set_title(what).blocking_pick_folder().and_then(|p| p.into_path().ok()) } else { Some(f.path.clone()) };
             let Some(path) = picked else { return ok() };
             let _ = tauri::Emitter::emit(app, "scan-start", ());
-            let f = ReadFolder { path, ..f };
-            let mut all = tracker_task::read_folders(&st);
-            all.retain(|x| x.path != f.path);
-            all.push(f.clone());
-            st.store().set_setting("reader.folders", &json!(all))?;
-            let rep = tracker_task::scan_reading(&st, &[f], false)?;
-            v(json!({ "folders": all, "report": rep }))
+            folders::add_reading(&|f| f(&st.store()), &st.settings(), ReadFolder { path, ..f })
         }
         "read.removeFolder" => {
             let p: PathBuf = arg(a, "path")?;
-            let all: Vec<ReadFolder> = tracker_task::read_folders(&st).into_iter().filter(|x| x.path != p).collect();
+            let all: Vec<ReadFolder> = folders::reading(&st.settings()).into_iter().filter(|x| x.path != p).collect();
             st.store().set_setting("reader.folders", &json!(all))?;
             v(all)
         }
@@ -146,12 +122,6 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
             let name = format!("w{id}-{}.{ext}", acgnm_core::db::now());
             std::fs::copy(&p, st.paths.covers_dir.join(&name))?;
             v(st.store().update_work(id, &WorkPatch { cover: Some(format!("cover/{name}")), ..Default::default() })?)
-        }
-        "works.setCoverUrl" => {
-            let id: i64 = arg(a, "id")?;
-            let url: String = arg(a, "url")?;
-            let file = meta::download_cover(&url, &st.paths.covers_dir, &format!("w{id}-{}", acgnm_core::db::now()))?;
-            v(st.store().update_work(id, &WorkPatch { cover: Some(format!("cover/{file}")), ..Default::default() })?)
         }
 
         // ── seasons / episodes / media ──
@@ -248,7 +218,6 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
         }
 
         // ── online sources ──
-        "providers.list" => v(st.providers().infos()),
         "tools.updateYtdlp" => {
             // yt-dlp needs frequent updates to keep up with site changes.
             let tools = st.providers().tools.clone();
@@ -260,59 +229,14 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
             st.reload_providers();
             v(st.providers().infos())
         }
-        "online.list" => {
-            let provider = opt::<String>(a, "provider")?;
-            let url = source_url(provider.as_deref().unwrap_or(""), &arg::<String>(a, "url")?)?;
-            let p = match provider {
-                Some(id) => st.providers().get(&id)?,
-                None => st.providers().for_url(&url)?,
-            };
-            v(p.list(&url)?)
-        }
-        "online.search" => {
-            let p = st.providers().get(&arg::<String>(a, "provider")?)?;
-            v(p.search(&arg::<String>(a, "query")?)?)
-        }
-        "online.import" => {
-            // Import a playlist / series URL as a work with streamed episodes.
-            let url = source_url("", &arg::<String>(a, "url")?)?;
-            if links::is_reading_site(&url) {
-                return links::add(&st.store(), &json!({ "url": url, "title": a["title"], "kind": a["kind"] }));
-            }
-            let providers = st.providers();
-            let p = providers.for_url(&url)?;
-            let items = p.list(&url)?;
-            let count = items.len();
-            let title = opt::<String>(a, "title")?.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "未命名播放清單".into());
-            let kind = opt::<String>(a, "kind")?.unwrap_or("anime".into());
-            let id = acgnm_core::tracker::import(&st.store(), &p.info().id, &url, &kind, &title, items)?;
-            v(json!({ "workId": id, "count": count }))
-        }
 
         // ── tracker (自動抓新集數) ──
-        "tracker.list" => v(st.store().list_subscriptions(opt(a, "workId")?)?),
-        "tracker.save" => v(st.store().save_subscription(&arg::<Subscription>(a, "sub")?)?),
-        "tracker.delete" => {
-            st.store().delete_subscription(arg(a, "id")?)?;
-            ok()
-        }
         "tracker.runAll" => tracker_task::run_all(app, false),
         "tracker.check" => {
             let sub = st.store().get_subscription(arg(a, "id")?)?;
             let mut lines = vec![];
             v(tracker_task::check_one(app, &sub, &mut lines))
         }
-        "tracker.preview" => {
-            let provider = opt::<String>(a, "provider")?;
-            let url = source_url(provider.as_deref().unwrap_or(""), &arg::<String>(a, "url")?)?;
-            let providers = st.providers();
-            let p = match provider {
-                Some(id) if !id.is_empty() => providers.get(&id)?,
-                _ => providers.for_url(&url)?,
-            };
-            v(p.list(&url)?.into_iter().take(50).collect::<Vec<_>>())
-        }
-        "tracker.items" => v(st.store().list_feed_items(opt::<String>(a, "status")?.as_deref(), opt(a, "limit")?.unwrap_or(200))?),
         "tracker.itemAction" => {
             let id: i64 = arg(a, "id")?;
             let action: String = arg(a, "action")?;
@@ -350,22 +274,6 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
         "share.rename" => {
             st.share.rename(arg(a, "id")?, &arg::<String>(a, "name")?)?;
             st.share.status()
-        }
-
-        // ── metadata (AniList) ──
-        "meta.search" => meta::search(&arg::<String>(a, "q")?, &opt::<String>(a, "kind")?.unwrap_or("anime".into())),
-        "meta.apply" => {
-            let work_id: i64 = arg(a, "workId")?;
-            let (m, cover) = meta::fetch_for_apply(arg(a, "anilistId")?, &st.paths.covers_dir, &format!("w{work_id}"))?;
-            let s = st.store();
-            meta::apply(&s, work_id, &m, cover, opt::<bool>(a, "genres")?.unwrap_or(true))
-        }
-        "meta.addRelated" => {
-            // Create a work for a related AniList entry and link it. The network comes first: it is what fails.
-            let work_id: i64 = arg(a, "workId")?;
-            let (m, cover) = meta::fetch_for_apply(arg(a, "anilistId")?, &st.paths.covers_dir, &format!("w{work_id}-rel"))?;
-            let kind = opt::<String>(a, "kind")?.unwrap_or("anime".into());
-            v(meta::add_related(&st.store(), work_id, &kind, &arg::<String>(a, "title")?, &arg::<String>(a, "relation")?, &m, cover)?)
         }
 
         // ── window & system ──
@@ -409,11 +317,11 @@ pub fn dispatch(app: &AppHandle, method: &str, a: &Value) -> Result<Value> {
             app.opener().open_path(arg::<String>(a, "path")?, None::<&str>)?;
             ok()
         }
-        // Everything that only needs the library database.
-        _ => match read::dispatch(&st.shelf, &|f| f(&st.store()), method, a) {
-            Some(r) => r,
-            None => acgnm_core::api::dispatch(&st.store(), method, a).unwrap_or_else(|| Err(anyhow!("未知的 API：{method}"))),
-        },
+        // Everything that needs no window: files being read, the network, or only the library.
+        _ => read::dispatch(&st.shelf, &|f| f(&st.store()), method, a)
+            .or_else(|| acgnm_core::api::dispatch_online(&|f| f(&st.store()), &st.providers(), &st.paths.covers_dir, method, a))
+            .or_else(|| acgnm_core::api::dispatch(&st.store(), method, a))
+            .unwrap_or_else(|| Err(anyhow!("未知的 API：{method}"))),
     }
 }
 
