@@ -77,6 +77,8 @@ mod tests {
         std::fs::write(&f, b"x").unwrap();
         let c = canonical(&f);
         assert!(c.exists() && !c.to_string_lossy().starts_with(r"\\?\"), "{c:?}");
+        // Outside Windows, `x/..` only resolves when `x` exists.
+        std::fs::create_dir(dir.path().join("x")).unwrap();
         assert_eq!(canonical(&dir.path().join("x/../Ep 01.mkv")), c);
         let raw = std::fs::canonicalize(dir.path()).unwrap();
         let missing = dir.path().join("none");
